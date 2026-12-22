@@ -1,18 +1,18 @@
 name: VPN Gate Node Check
 
 # 模板仓库默认不自动运行；Fork 后如需定时更新，取消下方 schedule 两行的 # 注释即可。
-# 额度建议：Cloudflare Workers 免费日额 10 万次，设每 2~4 小时一次（如 '0 */2 * * *'），
-# 单次检测约消耗 150~200 次请求（全天仅占 ~2%）；仓库连续 60 天无提交会自动暂停定时任务。
+# 额度建议：Cloudflare Workers 免费日额 10 万次，设每 4 小时一次（'0 */4 * * *'），
+# 单次检测约消耗 300~450 次请求（全天约占 ~2–3%）；仓库连续 60 天无提交会自动暂停定时任务。
 
 on:
   schedule:
-    - cron: '0 */2 * * *'
+    - cron: '0 */4 * * *'
   workflow_dispatch:
     inputs:
       max_nodes:
-        description: '最多检测多少个节点（默认 150 保护 CF 免费额度，0 = 全部）'
+        description: '最多检测多少个节点（默认 300 保护 CF 免费额度，0 = 全部）'
         required: false
-        default: '150'
+        default: '300'
       concurrency:
         description: '并发数（建议 16–24，过高易触发 Worker 限流）'
         required: false
@@ -63,7 +63,7 @@ jobs:
           CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
-          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '150' }}
+          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '300' }}
           CHECK_RETRIES: '1'
           EDGE_PER_NODE: '3'
           MIN_SUCCESS_RATIO: '0'
