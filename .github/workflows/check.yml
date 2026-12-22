@@ -21,6 +21,10 @@ on:
         description: '单节点检测超时（秒）'
         required: false
         default: '25'
+      priority_countries:
+        description: '优先检测与展示的国家代码（逗号分隔）'
+        required: false
+        default: 'US,KR,JP,SG,HK'
 
 permissions:
   contents: read
@@ -60,10 +64,11 @@ jobs:
 
       - name: Run pipeline
         env:
-          CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
+          DOMAIN: ${{ secrets.DOMAIN }}
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '300' }}
+          PRIORITY_COUNTRIES: ${{ github.event.inputs.priority_countries || 'US,KR,JP,SG,HK' }}
           CHECK_RETRIES: '1'
           EDGE_PER_NODE: '3'
           MIN_SUCCESS_RATIO: '0'
