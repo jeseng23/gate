@@ -130,11 +130,31 @@ DATA_CENTER_ORG_KEYWORDS = [
 ]
 
 RESIDENTIAL_ORG_KEYWORDS = [
+    # 日本
     "NTT EAST", "NTT WEST", "NTT COMMUNICATIONS", "NTT BROADBAND", "KDDI", "DOCOMO",
     "SOFTBANK", "AU COMMUNICATIONS", "J:COM", "JCOM", "OCN", "BIGLOBE",
-    "IIJ", "SEIKO", "CLEVER-NET", "AT&T", "COMCAST", "XFINITY", "VERIZON",
-    "TELUS", "ROGERS", "BELL CANADA", "VODAFONE", "ORANGE", "DEUTSCHE TELEKOM",
-    "BREEZE", "TIM S.P.A", "LIBERO", "FASTWEB", "FREE FRANCE", "BT OPEN",
+    "IIJ", "SEIKO", "CLEVER-NET",
+    # 韩国
+    "KOREA TELECOM", "KT CORPORATION", "KT CORP", "SK BROADBAND", "SK TELECOM",
+    "LG UPLUS", "LG DACOM", "LG POWERCOMM", "LG HELLO", "CJ HELLOVISION",
+    "D'LIVE", "DLIVE", "SEJONG TELECOM", "HYUNDAI HCN", "DREAMLINE",
+    # 美国 / 加拿大
+    "AT&T", "COMCAST", "XFINITY", "VERIZON", "CHARTER", "SPECTRUM",
+    "COX COMMUNICATIONS", "FRONTIER COMMUNICATIONS", "T-MOBILE", "CENTURYLINK",
+    "OPTIMUM", "ALTICE", "MEDIACOM", "WINDSTREAM", "ASTOUND", "SUDDENLINK",
+    "STARLINK", "SONIC.NET",
+    "TELUS", "ROGERS", "BELL CANADA", "SHAW COMMUNICATIONS", "VIDEOTRON",
+    # 台湾 / 香港 / 新加坡
+    "CHUNGHWA TELECOM", "HINET", "TAIWAN MOBILE", "FAR EASTONE", "KBRO",
+    "PCCW", "HKBN", "SMARTONE", "SINGTEL", "STARHUB", "MYREPUBLIC",
+    # 欧洲
+    "VODAFONE", "ORANGE", "DEUTSCHE TELEKOM", "TELEFONICA", "MOVISTAR",
+    "VIRGIN MEDIA", "SKY UK", "BT OPEN", "BRITISH TELECOM", "TALKTALK", "PLUSNET",
+    "BOUYGUES", "BREEZE", "TIM S.P.A", "LIBERO", "FASTWEB", "FREE FRANCE",
+    "ZIGGO", "SWISSCOM", "TELIA", "ROSTELECOM", "MEGAFON",
+    # 东南亚 / 澳新 / 拉美
+    "TELSTRA", "OPTUS", "TRUE INTERNET", "VNPT", "VIETTEL", "FPT TELECOM",
+    "PLDT", "GLOBE TELECOM", "TELEKOM MALAYSIA", "TELMEX",
 ]
 
 COUNTRY_ZH = {
@@ -413,7 +433,7 @@ class Config:
             check_timeout=_env_float("CHECK_TIMEOUT", 25.0, minimum=1.0),
             deadline_s=_env_float("CHECK_DEADLINE", 1200.0, minimum=30.0),
             http_timeout=_env_float("HTTP_TIMEOUT", 60.0, minimum=5.0),
-            max_check_nodes=_env_int("MAX_CHECK_NODES", 150),
+            max_check_nodes=_env_int("MAX_CHECK_NODES", 300),
             public_dir=os.environ.get("PUBLIC_DIR", os.path.join(REPO_DIR, "public")),
             template_html=os.path.join(REPO_DIR, "web", "index.html"),
             edge_hosts=tuple(edge_hosts),
