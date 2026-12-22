@@ -62,6 +62,7 @@ DEFAULT_VPNGATE_EXTRA_MIRRORS = (
     "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
 )
 DEFAULT_OPTIMAL_API = ""
+DEFAULT_PRIORITY_COUNTRIES = ("US", "KR", "JP", "SG", "HK")
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -324,6 +325,8 @@ def normalize_endpoint(raw: str) -> str | None:
             host, port = text.rsplit(":", 1)
         else:  # 裸 IPv6
             host, port = text, "443"
+            if not re.fullmatch(r"[0-9A-Fa-f:.]+", host):
+                return None
         if colons <= 1 and not re.fullmatch(r"[A-Za-z0-9.-]+", host):
             return None
 
@@ -361,6 +364,17 @@ def parse_edge_hosts(raw: str) -> list[str]:
             seen.add(endpoint)
             endpoints.append(endpoint)
     return endpoints
+
+
+def parse_country_codes(raw: str) -> tuple[str, ...]:
+    codes: list[str] = []
+    seen: set[str] = set()
+    for item in re.split(r"[,，\s]+", raw or ""):
+        code = item.strip().upper()
+        if code and code not in seen:
+            seen.add(code)
+            codes.append(code)
+    return tuple(codes)
 
 
 def derive_nodes_url() -> str:
@@ -401,14 +415,13 @@ class Config:
     edge_probe_timeout: float = 3.5
     probe_edges: bool = True
     merge_mirror: bool = True
+    priority_countries: tuple[str, ...] = DEFAULT_PRIORITY_COUNTRIES
 
     @classmethod
     def load(cls) -> "Config":
         raw_worker = os.environ.get("CHECK_WORKER", "").strip()
         if not raw_worker:
-            domain = os.environ.get("DOMAIN", "").strip()
-            if domain:
-                raw_worker = f"https://{domain}/check?sstp=vpn:vpn@"
+            raw_worker = os.environ.get("DOMAIN", "").strip()
         worker_base = normalize_worker_base(raw_worker)
 
         static_raw = os.environ.get("HOSTS_ENTRY", "").strip()
@@ -424,6 +437,11 @@ class Config:
             )
         else:
             extra_mirrors = DEFAULT_VPNGATE_EXTRA_MIRRORS
+
+        if "PRIORITY_COUNTRIES" in os.environ:
+            priority_countries = parse_country_codes(os.environ["PRIORITY_COUNTRIES"])
+        else:
+            priority_countries = DEFAULT_PRIORITY_COUNTRIES
 
         return cls(
             vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API),
@@ -449,6 +467,7 @@ class Config:
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             probe_edges=_env_bool("PROBE_EDGES", True),
             merge_mirror=_env_bool("MERGE_MIRROR", True),
+            priority_countries=priority_countries,
         )
 
 
@@ -753,12 +772,54 @@ def dedupe_nodes(nodes: Iterable[Node]) -> list[Node]:
     return unique
 
 
-def prioritize(nodes: list[Node]) -> list[Node]:
-    """按 Ping 升序、Score 降序预排序，让抽样先测质量更好的节点。"""
-    return sorted(
-        nodes,
-        key=lambda n: (n.ping is None, n.ping or 0, -(n.score or 0), n.host),
-    )
+def prioritize(nodes: list[Node], priority_countries: Iterable[str] = ()) -> list[Node]:
+    """按国家优先级轮询 + Ping 升序 / Score 降序预排序。
+
+    当指定 priority_countries（如 US, KR, JP, SG, HK）时，先按国家轮询抽取优先国家节点，
+    避免单一低 Ping 国家（如日本）在截断前占满全部检测名额；其余国家按 Ping/Score 排在后面。
+    """
+    def sort_key(n: Node) -> tuple[bool, int, int, str]:
+        return (n.ping is None, n.ping or 0, -(n.score or 0), n.host)
+
+    priority_order: list[str] = []
+    seen_codes: set[str] = set()
+    for code in priority_countries:
+        upper = (code or "").strip().upper()
+        if upper and upper not in seen_codes:
+            seen_codes.add(upper)
+            priority_order.append(upper)
+
+    if not priority_order:
+        return sorted(nodes, key=sort_key)
+
+    buckets: dict[str, list[Node]] = {code: [] for code in priority_order}
+    others: list[Node] = []
+    for node in nodes:
+        code = (node.country_code or "").strip().upper()
+        if code in buckets:
+            buckets[code].append(node)
+        else:
+            others.append(node)
+
+    for code in priority_order:
+        buckets[code].sort(key=sort_key)
+    others.sort(key=sort_key)
+
+    ordered: list[Node] = []
+    idx = 0
+    while True:
+        added = False
+        for code in priority_order:
+            bucket = buckets[code]
+            if idx < len(bucket):
+                ordered.append(bucket[idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+
+    ordered.extend(others)
+    return ordered
 
 
 # ---------------------------------------------------------------------------
@@ -921,14 +982,16 @@ def check_all(
     deadline = time.monotonic() + cfg.deadline_s
     retries = 0 if _is_loopback_url(cfg.worker_base) else cfg.check_retries
     stop_event = threading.Event()
-    with ThreadPoolExecutor(max_workers=cfg.concurrency) as pool:
-        futures = {
-            pool.submit(
-                check_one, node, session, cfg.worker_base, cfg.check_timeout, retries, 1.5, stop_event
-            ): node
-            for node in nodes
-        }
-        pending = set(futures)
+    pool = ThreadPoolExecutor(max_workers=cfg.concurrency)
+    futures = {
+        pool.submit(
+            check_one, node, session, cfg.worker_base, cfg.check_timeout, retries, 1.5, stop_event
+        ): node
+        for node in nodes
+    }
+    pending = set(futures)
+    timed_out = 0
+    try:
         try:
             for future in as_completed(pending, timeout=max(0.1, deadline - time.monotonic())):
                 pending.discard(future)
@@ -936,36 +999,39 @@ def check_all(
         except TimeoutError:
             log("CLOUDFLARE WORKER", f"整体检测超时（{cfg.deadline_s:.0f}s），未完成的节点按失败处理")
 
-    timed_out = 0
-    for future in pending:
-        node = futures[future]
-        if future.done() and not future.cancelled():
-            # 截止瞬间刚好完成的请求，结果依然有效，不要丢掉
-            try:
-                results.append(future.result())
-                continue
-            except Exception:  # noqa: BLE001
-                pass
-        future.cancel()
-        stub = node.to_dict()
-        stub.update(
-            {
-                "protocol": "sstp",
-                "link": f"sstp://vpn:vpn@{node.host}:{node.port}",
-                "status": "failed",
-                "success": False,
-                "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-                "exit": None,
-                "latency_ms": None,
-                "colo": None,
-                "error": "整体检测超时，未完成",
-                "worker_error": False,
-                "residential": "unknown",
-                "attempts": 0,
-            }
-        )
-        results.append(stub)
-        timed_out += 1
+        for future in pending:
+            node = futures[future]
+            if future.done() and not future.cancelled():
+                # 截止瞬间刚好完成的请求，结果依然有效，不要丢掉
+                try:
+                    results.append(future.result())
+                    continue
+                except Exception:  # noqa: BLE001
+                    pass
+            future.cancel()
+            stub = node.to_dict()
+            stub.update(
+                {
+                    "protocol": "sstp",
+                    "link": f"sstp://vpn:vpn@{node.host}:{node.port}",
+                    "status": "failed",
+                    "success": False,
+                    "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                    "exit": None,
+                    "latency_ms": None,
+                    "colo": None,
+                    "error": "整体检测超时，未完成",
+                    "worker_error": False,
+                    "rate_limited": False,
+                    "residential": "unknown",
+                    "attempts": 0,
+                }
+            )
+            results.append(stub)
+            timed_out += 1
+    finally:
+        # 超时不阻塞等待残留请求，直接取消未开始的任务
+        pool.shutdown(wait=not bool(pending), cancel_futures=True)
 
     if stop_event.is_set():
         log("CLOUDFLARE WORKER", "检测到 HTTP 429 限流，已自动熔断剩余检测以保护免费额度")
@@ -1207,9 +1273,14 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     lines: list[str] = []
     seen_links: set[str] = set()
     index = 0
+    priority_rank = {code.upper(): idx for idx, code in enumerate(cfg.priority_countries)}
     ordered = sorted(
         data["countries"].items(),
-        key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
+        key=lambda kv: (
+            priority_rank.get(str(kv[1].get("code") or kv[0]).upper(), len(priority_rank)),
+            -int(kv[1].get("count") or 0),
+            str(kv[1].get("code") or kv[0]),
+        ),
     )
     for code, group in ordered:
         name = COUNTRY_ZH.get(code) or group.get("name") or code
@@ -1361,96 +1432,98 @@ def main() -> None:
         die("配置", str(exc))
 
     # 外部抓取用带重试会话；Worker 检测关闭底层自动重试，严格控制免费额度消耗
-    api_session = make_session(pool_size=8, retries=2)
-    worker_session = make_session(pool_size=cfg.concurrency, retries=0)
-
-    log("CONFIG", f"检测地址: {cfg.worker_base.rsplit('?', 1)[0]}?sstp=***")
-    log(
-        "CONFIG",
-        f"并发 {cfg.concurrency}, 重试 {cfg.check_retries}, 单节点超时 {cfg.check_timeout}s, "
-        f"检测上限 {cfg.max_check_nodes or '不限'}, 优质节点入口倍数 x{cfg.edge_per_node}",
-    )
-
-    rows, source = fetch_vpngate(cfg, api_session)
-    raw_count = len(rows)
-    if raw_count == 0:
-        die("VPN GATE", "VPN Gate 返回 0 个原始节点，拒绝生成空结果")
-
-    sstp_nodes = to_sstp_nodes(rows)
-    sstp_count = len(sstp_nodes)
-    if sstp_count == 0:
-        die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
-
-    unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
-    total_unique = len(unique_nodes)
-    if cfg.max_check_nodes > 0 and total_unique > cfg.max_check_nodes:
-        unique_nodes = unique_nodes[: cfg.max_check_nodes]
+    with (
+        make_session(pool_size=8, retries=2) as api_session,
+        make_session(pool_size=cfg.concurrency, retries=0) as worker_session,
+    ):
+        log("CONFIG", f"检测地址: {cfg.worker_base.rsplit('?', 1)[0]}?sstp=***")
+        priority_label = ",".join(cfg.priority_countries) if cfg.priority_countries else "不限"
         log(
-            "VPN GATE",
-            f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique} "
-            f"(按额度上限截取前 {len(unique_nodes)} 个优质候选)",
-        )
-    else:
-        log("VPN GATE", f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique}")
-
-    log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
-
-    check_started = time.time()
-    results, timed_out = check_all(unique_nodes, worker_session, cfg)
-    elapsed = time.time() - check_started
-
-    success = [r for r in results if r.get("success")]
-    failed = [r for r in results if not r.get("success")]
-    worker_errors = [r for r in failed if r.get("worker_error")]
-    worker_requests = sum(int(r.get("attempts") or 0) for r in results)
-    quota_pct = (worker_requests / CF_FREE_DAILY_REQUESTS) * 100
-
-    log(
-        "CLOUDFLARE WORKER",
-        f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, "
-        f"实际消耗 Worker 请求 {worker_requests} 次（占免费日额 {quota_pct:.2f}%）, 用时 {elapsed:.1f}s",
-    )
-
-    if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
-        die("CLOUDFLARE WORKER", "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
-
-    if unique_nodes and not success:
-        die("RESULT", "所有节点检测失败，本次不发布（保留上一次产物）")
-
-    ratio = len(success) / len(unique_nodes) if unique_nodes else 0.0
-    if cfg.min_success_ratio > 0 and ratio < cfg.min_success_ratio:
-        die(
-            "RESULT",
-            f"成功率 {ratio:.1%} 低于阈值 {cfg.min_success_ratio:.1%}，"
-            "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
+            "CONFIG",
+            f"并发 {cfg.concurrency}, 重试 {cfg.check_retries}, 单节点超时 {cfg.check_timeout}s, "
+            f"检测上限 {cfg.max_check_nodes or '不限'}, 优先国家 {priority_label}, 优质节点入口倍数 x{cfg.edge_per_node}",
         )
 
-    edge_hosts, edge_total = resolve_edge_hosts(cfg, api_session)
-    edge_alive = len(edge_hosts)
+        rows, source = fetch_vpngate(cfg, api_session)
+        raw_count = len(rows)
+        if raw_count == 0:
+            die("VPN GATE", "VPN Gate 返回 0 个原始节点，拒绝生成空结果")
 
-    worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
-    data = build_outputs(
-        results=results,
-        raw_count=raw_count,
-        sstp_count=sstp_count,
-        source=source,
-        worker_host=worker_host,
-        duration_s=time.time() - started,
-        timed_out=timed_out,
-        edge_total=edge_total,
-        edge_alive=edge_alive,
-        worker_requests=worker_requests,
-    )
+        sstp_nodes = to_sstp_nodes(rows)
+        sstp_count = len(sstp_nodes)
+        if sstp_count == 0:
+            die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
-    data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
-    nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
-    log("RESULT", f"可用出口 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
-    log("WEBSITE", f"生成 {_display_path(data_path)}")
-    log("WEBSITE", f"生成 {_display_path(html_path)}")
-    log("WEBSITE", f"生成 {_display_path(nodes_path)}")
-    log("USAGE", f"把 {cfg.nodes_url} 填入 edgetunnel 后台「自定义优选 IP」")
-    write_step_summary(data, nodes_count, cfg)
-    log("WEBSITE", "完成（GitHub Pages 部署由 workflow 执行）")
+        unique_nodes = prioritize(dedupe_nodes(sstp_nodes), cfg.priority_countries)
+        total_unique = len(unique_nodes)
+        if cfg.max_check_nodes > 0 and total_unique > cfg.max_check_nodes:
+            unique_nodes = unique_nodes[: cfg.max_check_nodes]
+            log(
+                "VPN GATE",
+                f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique} "
+                f"(按额度上限截取前 {len(unique_nodes)} 个优质候选)",
+            )
+        else:
+            log("VPN GATE", f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique}")
+
+        log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
+
+        check_started = time.time()
+        results, timed_out = check_all(unique_nodes, worker_session, cfg)
+        elapsed = time.time() - check_started
+
+        success = [r for r in results if r.get("success")]
+        failed = [r for r in results if not r.get("success")]
+        worker_errors = [r for r in failed if r.get("worker_error")]
+        worker_requests = sum(int(r.get("attempts") or 0) for r in results)
+        quota_pct = (worker_requests / CF_FREE_DAILY_REQUESTS) * 100
+
+        log(
+            "CLOUDFLARE WORKER",
+            f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, "
+            f"实际消耗 Worker 请求 {worker_requests} 次（占免费日额 {quota_pct:.2f}%）, 用时 {elapsed:.1f}s",
+        )
+
+        if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
+            die("CLOUDFLARE WORKER", "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
+
+        if unique_nodes and not success:
+            die("RESULT", "所有节点检测失败，本次不发布（保留上一次产物）")
+
+        ratio = len(success) / len(unique_nodes) if unique_nodes else 0.0
+        if cfg.min_success_ratio > 0 and ratio < cfg.min_success_ratio:
+            die(
+                "RESULT",
+                f"成功率 {ratio:.1%} 低于阈值 {cfg.min_success_ratio:.1%}，"
+                "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
+            )
+
+        edge_hosts, edge_total = resolve_edge_hosts(cfg, api_session)
+        edge_alive = len(edge_hosts)
+
+        worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
+        data = build_outputs(
+            results=results,
+            raw_count=raw_count,
+            sstp_count=sstp_count,
+            source=source,
+            worker_host=worker_host,
+            duration_s=time.time() - started,
+            timed_out=timed_out,
+            edge_total=edge_total,
+            edge_alive=edge_alive,
+            worker_requests=worker_requests,
+        )
+
+        data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
+        nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
+        log("RESULT", f"可用出口 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
+        log("WEBSITE", f"生成 {_display_path(data_path)}")
+        log("WEBSITE", f"生成 {_display_path(html_path)}")
+        log("WEBSITE", f"生成 {_display_path(nodes_path)}")
+        log("USAGE", f"把 {cfg.nodes_url} 填入 edgetunnel 后台「自定义优选 IP」")
+        write_step_summary(data, nodes_count, cfg)
+        log("WEBSITE", "完成（GitHub Pages 部署由 workflow 执行）")
 
 
 if __name__ == "__main__":
