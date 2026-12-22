@@ -111,7 +111,19 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     for key, value in extra.items():
         monkeypatch.setenv(key, value)
-    for key in ("DOMAIN", "MAX_CHECK_NODES", "MIN_SUCCESS_RATIO", "EDGE_PER_NODE"):
+    for key in (
+        "DOMAIN",
+        "HOSTS_ENTRY",
+        "NODES_URL",
+        "MAX_CHECK_NODES",
+        "MIN_SUCCESS_RATIO",
+        "MAX_RESIDENTIAL_PER_COUNTRY",
+        "MAX_DATACENTER_PER_COUNTRY",
+        "EDGE_PER_NODE",
+        "FAST_LATENCY_MS",
+        "EDGE_PROBE_TIMEOUT",
+        "GITHUB_STEP_SUMMARY",
+    ):
         if key not in extra:
             monkeypatch.delenv(key, raising=False)
 
@@ -140,7 +152,7 @@ def test_main_generates_all_artifacts(server, monkeypatch, tmp_path):
     assert "VPN Gate SSTP" in html
 
 
-def test_main_refuses_to_publish_when_all_checks_fail(server, monkeypatch, tmp_path):
+def test_main_refuses_to_publish_when_all_checks_fail(server, monkeypatch, tmp_path, capsys):
     base = server(make_csv(), CHECK_FAIL)
     public_dir = tmp_path / "public"
     prepare_env(monkeypatch, base, public_dir)
@@ -149,11 +161,12 @@ def test_main_refuses_to_publish_when_all_checks_fail(server, monkeypatch, tmp_p
         vpngate.main()
 
     assert excinfo.value.code == 2
+    assert "所有节点检测失败" in capsys.readouterr().out
     assert not (public_dir / "data.json").exists()
     assert not (public_dir / "nodes.txt").exists()
 
 
-def test_main_fails_fast_without_worker_config(server, monkeypatch, tmp_path):
+def test_main_fails_fast_without_worker_config(server, monkeypatch, tmp_path, capsys):
     base = server(make_csv(), CHECK_OK)
     prepare_env(monkeypatch, base, tmp_path / "public")
     monkeypatch.delenv("CHECK_WORKER", raising=False)
@@ -162,6 +175,7 @@ def test_main_fails_fast_without_worker_config(server, monkeypatch, tmp_path):
         vpngate.main()
 
     assert excinfo.value.code == 2
+    assert "未配置检测 Worker 地址" in capsys.readouterr().out
     assert not (tmp_path / "public").exists()
 
 
@@ -233,6 +247,20 @@ def test_main_merges_multiple_mirrors_and_exports_multi_edge(server, monkeypatch
 
     lines = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 6
-    assert "public-vpn-1.opengw.net:443" in lines[0]
-    assert "public-vpn-3.opengw.net:443" in lines[2]
-    assert "public-vpn-4.opengw.net:8443" in lines[4]
+    exported_targets = set()
+    for i in range(0, 6, 2):
+        line1, line2 = lines[i], lines[i + 1]
+        assert "-线1$sstp://vpn:vpn@" in line1
+        assert "-线2$sstp://vpn:vpn@" in line2
+        target1 = line1.split("$sstp://vpn:vpn@", 1)[1]
+        target2 = line2.split("$sstp://vpn:vpn@", 1)[1]
+        assert target1 == target2
+        edge1 = line1.split("#", 1)[0]
+        edge2 = line2.split("#", 1)[0]
+        assert {edge1, edge2} == {"edge1.example.com:443", "edge2.example.com:8443"}
+        exported_targets.add(target1)
+    assert exported_targets == {
+        "public-vpn-1.opengw.net:443",
+        "public-vpn-3.opengw.net:443",
+        "public-vpn-4.opengw.net:8443",
+    }
