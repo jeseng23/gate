@@ -155,11 +155,18 @@ def test_parse_csv_reads_header_and_skips_star_rows():
 def test_to_sstp_nodes_keeps_full_domain_and_skips_missing_proto():
     rows = [
         {
+            "host": "missing-proto.vpngate.net",
+            "ip": "1.1.1.0",
+            "country_long": "Japan",
+            "country_short": "JP",
+            "config_b64": b64("remote 1.1.1.0 443\n"),
+        },
+        {
             "host": "public-vpn-9.vpngate.net",
             "ip": "1.1.1.1",
             "country_long": "Japan",
             "country_short": "JP",
-            "config_b64": b64("remote 1.1.1.1 443\n"),
+            "config_b64": b64("proto tcp\nremote 1.1.1.1 443\n"),
         },
         {
             "host": "public-vpn-10",
@@ -170,8 +177,7 @@ def test_to_sstp_nodes_keeps_full_domain_and_skips_missing_proto():
         },
     ]
     nodes = vpngate.to_sstp_nodes(rows)
-    assert len(nodes) == 1
-    assert nodes[0].host == "public-vpn-10.opengw.net"
+    assert [n.host for n in nodes] == ["public-vpn-9.vpngate.net", "public-vpn-10.opengw.net"]
 
 
 def test_parse_mirror_json_reads_servers():
