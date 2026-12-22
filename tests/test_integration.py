@@ -122,6 +122,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
         "EDGE_PER_NODE",
         "FAST_LATENCY_MS",
         "EDGE_PROBE_TIMEOUT",
+        "PRIORITY_COUNTRIES",
         "GITHUB_STEP_SUMMARY",
     ):
         if key not in extra:

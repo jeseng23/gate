@@ -94,10 +94,16 @@ def test_normalize_worker_empty_raises():
         ("1.2.3.4:99999", None),
         ("", None),
         ("bad host", None),
+        ("bad:host:with space", None),
     ],
 )
 def test_normalize_endpoint(raw, expected):
     assert vpngate.normalize_endpoint(raw) == expected
+
+
+def test_parse_country_codes():
+    assert vpngate.parse_country_codes("us, kr，JP  sg, hk, US") == ("US", "KR", "JP", "SG", "HK")
+    assert vpngate.parse_country_codes("") == ()
 
 
 def test_parse_edge_hosts_dedupes_and_skips_invalid():
@@ -218,6 +224,28 @@ def test_dedupe_and_prioritize():
     assert len(unique) == 3
     ordered = vpngate.prioritize(unique)
     assert [n.host for n in ordered] == ["c.opengw.net", "b.opengw.net", "a.opengw.net"]
+
+
+def test_prioritize_interleaves_priority_countries_before_others():
+    nodes = [
+        Node("jp1.opengw.net", 443, "1.1.1.1", "Japan", "JP", ping=5, score=100),
+        Node("jp2.opengw.net", 443, "1.1.1.2", "Japan", "JP", ping=8, score=90),
+        Node("de1.opengw.net", 443, "1.1.1.3", "Germany", "DE", ping=10, score=99),
+        Node("us1.opengw.net", 443, "1.1.1.4", "United States", "US", ping=180, score=50),
+        Node("kr1.opengw.net", 443, "1.1.1.5", "Korea", "KR", ping=40, score=60),
+        Node("sg1.opengw.net", 443, "1.1.1.6", "Singapore", "SG", ping=90, score=70),
+        Node("hk1.opengw.net", 443, "1.1.1.7", "Hong Kong", "HK", ping=70, score=80),
+    ]
+    ordered = vpngate.prioritize(nodes, ("US", "KR", "JP", "SG", "HK"))
+    assert [n.host for n in ordered] == [
+        "us1.opengw.net",
+        "kr1.opengw.net",
+        "jp1.opengw.net",
+        "sg1.opengw.net",
+        "hk1.opengw.net",
+        "jp2.opengw.net",
+        "de1.opengw.net",
+    ]
 
 
 def test_classify_prefers_worker_flag():
@@ -426,6 +454,60 @@ def test_build_outputs_stats_and_country_grouping():
     assert group["datacenter"] == 1
     assert group["nodes"][0]["host"] == "a.opengw.net"
     assert "available" not in data
+
+
+def test_build_nodes_text_orders_priority_countries_first():
+    data = {
+        "countries": {
+            "DE": {"code": "DE", "name": "德国", "count": 5, "nodes": [
+                {"host": "de.opengw.net", "port": 443, "residential": "residential", "latency_ms": 50},
+            ]},
+            "JP": {"code": "JP", "name": "日本", "count": 4, "nodes": [
+                {"host": "jp.opengw.net", "port": 443, "residential": "residential", "latency_ms": 30},
+            ]},
+            "US": {"code": "US", "name": "美国", "count": 1, "nodes": [
+                {"host": "us.opengw.net", "port": 443, "residential": "residential", "latency_ms": 150},
+            ]},
+            "KR": {"code": "KR", "name": "韩国", "count": 1, "nodes": [
+                {"host": "kr.opengw.net", "port": 443, "residential": "residential", "latency_ms": 60},
+            ]},
+        }
+    }
+    cfg = make_config(edge_per_node=1, priority_countries=("US", "KR", "JP", "SG", "HK"))
+    lines = vpngate.build_nodes_text(data, ["e1.example.com:443"], cfg).strip().splitlines()
+    assert [line.split("$sstp://vpn:vpn@", 1)[1] for line in lines] == [
+        "us.opengw.net:443",
+        "kr.opengw.net:443",
+        "jp.opengw.net:443",
+        "de.opengw.net:443",
+    ]
+
+
+def test_check_all_respects_deadline_without_hanging(monkeypatch):
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_check(node, *args, **kwargs):
+        started.set()
+        release.wait(timeout=3.0)
+        return {"host": node.host, "port": node.port, "success": True, "attempts": 1}
+
+    monkeypatch.setattr(vpngate, "check_one", slow_check)
+    cfg = make_config(concurrency=1, deadline_s=0.15)
+    nodes = [
+        Node("n1.opengw.net", 443, "1.1.1.1", "United States", "US"),
+        Node("n2.opengw.net", 443, "1.1.1.2", "Korea", "KR"),
+    ]
+    t0 = vpngate.time.monotonic()
+    results, timed_out = vpngate.check_all(nodes, None, cfg)
+    elapsed = vpngate.time.monotonic() - t0
+    release.set()
+
+    assert timed_out == 2
+    assert len(results) == 2
+    assert elapsed < 1.5
 
 
 def test_atomic_write_text(tmp_path):
