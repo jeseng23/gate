@@ -159,7 +159,7 @@
     (function () {
       'use strict';
 
-      var state = { data: null, filter: 'all', keyword: '', timer: null };
+      var state = { data: null, filter: 'all', keyword: '', timer: null, toastTimer: null };
 
       function esc(value) {
         return String(value == null ? '' : value)
@@ -174,7 +174,8 @@
         var el = document.getElementById('toast');
         el.textContent = message;
         el.classList.add('show');
-        setTimeout(function () { el.classList.remove('show'); }, 1800);
+        clearTimeout(state.toastTimer);
+        state.toastTimer = setTimeout(function () { el.classList.remove('show'); }, 1800);
       }
 
       function copyText(text) {
