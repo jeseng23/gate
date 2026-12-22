@@ -229,6 +229,13 @@ def test_classify_prefers_worker_flag():
 def test_classify_falls_back_to_org_keywords():
     assert vpngate.classify_network("Google LLC", None) == "datacenter"
     assert vpngate.classify_network("NTT EAST", None) == "residential"
+    assert vpngate.classify_network("Korea Telecom", None) == "residential"
+    assert vpngate.classify_network("SK Broadband Co Ltd", None) == "residential"
+    assert vpngate.classify_network("LG Uplus Corp.", None) == "residential"
+    assert vpngate.classify_network("Charter Communications / Spectrum", None) == "residential"
+    assert vpngate.classify_network("Cox Communications Inc.", None) == "residential"
+    assert vpngate.classify_network("Chunghwa Telecom Co., Ltd.", None) == "residential"
+    assert vpngate.classify_network("Virgin Media Limited", None) == "residential"
     assert vpngate.classify_network(None, None) == "unknown"
 
 
