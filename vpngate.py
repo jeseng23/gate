@@ -516,7 +516,7 @@ class Config:
             check_timeout=_env_float("CHECK_TIMEOUT", 25.0, minimum=1.0),
             deadline_s=_env_float("CHECK_DEADLINE", 1200.0, minimum=30.0),
             http_timeout=_env_float("HTTP_TIMEOUT", 60.0, minimum=5.0),
-            max_check_nodes=_env_int("MAX_CHECK_NODES", 300),
+            max_check_nodes=_env_int("MAX_CHECK_NODES", 150),
             public_dir=os.environ.get("PUBLIC_DIR", os.path.join(REPO_DIR, "public")),
             template_html=os.path.join(REPO_DIR, "web", "index.html"),
             edge_hosts=tuple(edge_hosts),

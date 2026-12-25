@@ -48,7 +48,7 @@ GitHub Actions (手动或 cron)
 
 ## 自动更新（定时任务）
 
-`.github/workflows/check.yml` 默认每 4 小时自动运行一次（`cron: '0 */4 * * *'`），单次检测约消耗 300–450 次 Cloudflare Worker 请求（占免费日额 10 万次约 2–3%）。如需关闭或调整频率，修改 `.github/workflows/check.yml` 中的 `schedule` 段落即可：
+`.github/workflows/check.yml` 默认每 4 小时自动运行一次（`cron: '0 */4 * * *'`），单次检测约消耗 150–225 次 Cloudflare Worker 请求（占免费日额 10 万次约 1–1.5%）。如需关闭或调整频率，修改 `.github/workflows/check.yml` 中的 `schedule` 段落即可：
 
 ```yaml
 on:
@@ -77,7 +77,7 @@ on:
 | `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
 | `CHECK_RETRIES` | `1` | 单节点检测瞬态失败后的重试次数，`0` 表示不重试 |
 | `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），超时未完成的节点按失败处理 |
-| `MAX_CHECK_NODES` | `300` | 最多检测多少个节点，`0` 表示全部；按优先国家轮询 + Ping 从低到高截取 |
+| `MAX_CHECK_NODES` | `150` | 最多检测多少个节点，`0` 表示全部；按优先国家轮询 + Ping 从低到高截取 |
 | `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `50` | 每个国家/地区写入 nodes.txt 的住宅节点上限 |
 | `MAX_DATACENTER_PER_COUNTRY` | `30` | 每个国家/地区写入 nodes.txt 的机房/未知节点上限 |
