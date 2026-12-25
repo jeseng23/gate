@@ -12,9 +12,10 @@
 - **默认聚焦韩国 (KR)、美国 (US)、日本 (JP) 且实测延迟 `< 200ms`**：在请求 Worker 前先按国家白名单预过滤节省免费额度，实测后再以真实出口 IP 国家和严格 `< 200ms` 延迟二次把关（均可通过环境变量自定义或关闭）
 - **多源合并抓取**：同时拉取 VPN Gate 官方 API 与多个活跃 GitHub 镜像并合并去重，扩大候选节点池；单源失效自动跳过/回退
 - Cloudflare Worker 检测真实出口 IP、ASN、机房/住宅属性、延迟，并支持失败自动重试，降低偶发超时误杀
-- **优选入口自动探活与多端口轮换**：内置 443 + 8443 混合 Cloudflare 优选域名池，运行前自动校验 `/cdn-cgi/trace` 剔除失效或超时域名（绝不添加超时入口），住宅与低延迟节点自动分配多条入口互为备份
+- **优选入口自动探活与 443 优先排序**：内置 443 + 8443 混合 Cloudflare 优选域名池，运行前自动校验 `/cdn-cgi/trace` 剔除失效或超时域名（绝不添加超时入口），优先分配 443 TLS 入口以最大化兼容 v2rayNG / Clash，住宅与低延迟节点自动分配多条入口互为备份
+- **原生兼容 v2rayNG 与 Clash（Clash Meta / Mihomo / Clash Verge）**：备注自动剔除 URI / YAML 敏感字符；配置可选 Secret `VLESS_UUID` 后自动额外生成 Base64 订阅 `v2rayng.txt` 与 Clash 配置 `clash.yaml`
 - 检测结果自动按国家/地区归类，住宅出口优先
-- 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、订阅文件（`nodes.txt`）
+- 同时产出仪表盘（`index.html`）、结构化数据（`data.json`）、订阅文件（`nodes.txt`，以及配置 `VLESS_UUID` 后的 `v2rayng.txt` / `clash.yaml`）
 - 源站全部失败、检测整体失败或优选入口探活全部失败/超时时**拒绝发布**，不会用空结果覆盖你上一份订阅
 - 所有配置走环境变量 / GitHub Secret，不写死域名
 
@@ -48,7 +49,7 @@ GitHub Actions (手动或 cron)
 
 ## 自动更新（定时任务）
 
-`.github/workflows/check.yml` 默认每 4 小时自动运行一次（`cron: '0 */4 * * *'`），单次检测约消耗 150–225 次 Cloudflare Worker 请求（占免费日额 10 万次约 1–1.5%）。如需关闭或调整频率，修改 `.github/workflows/check.yml` 中的 `schedule` 段落即可：
+`.github/workflows/check.yml` 默认每 4 小时自动运行一次（`cron: '0 */4 * * *'`），单次检测约消耗 200–300 次 Cloudflare Worker 请求（占免费日额 10 万次约 1.2–1.8%）。如需关闭或调整频率，修改 `.github/workflows/check.yml` 中的 `schedule` 段落即可：
 
 ```yaml
 on:
@@ -77,7 +78,7 @@ on:
 | `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
 | `CHECK_RETRIES` | `1` | 单节点检测瞬态失败后的重试次数，`0` 表示不重试 |
 | `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），超时未完成的节点按失败处理 |
-| `MAX_CHECK_NODES` | `150` | 最多检测多少个节点，`0` 表示全部；按优先国家轮询 + Ping 从低到高截取 |
+| `MAX_CHECK_NODES` | `200` | 最多检测多少个节点，`0` 表示全部；按优先国家轮询 + Ping 从低到高截取 |
 | `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `50` | 每个国家/地区写入 nodes.txt 的住宅节点上限 |
 | `MAX_DATACENTER_PER_COUNTRY` | `30` | 每个国家/地区写入 nodes.txt 的机房/未知节点上限 |
@@ -92,6 +93,10 @@ on:
 | `VPNGATE_EXTRA_MIRRORS` | 内置活跃镜像列表 | 额外合并拉取的镜像 URL，逗号分隔，置空可关闭额外镜像 |
 | `MERGE_MIRROR` | `1` | 是否把镜像源节点与官方 API 合并去重（`0` 表示仅失败时才回退镜像） |
 | `NODES_URL` | 自动推导 | 仅用于日志展示；默认按 `GITHUB_REPOSITORY` 推导 |
+| `VLESS_UUID` | 空 | 可选；填写你的 VLESS UUID 后，自动额外生成 `v2rayng.txt` 与 `clash.yaml` 原生订阅 |
+| `VLESS_HOST` | 默认取 Worker 域名 | 可选；VLESS WS 的 `Host` / `SNI` 域名，留空时自动使用 `DOMAIN` / `CHECK_WORKER` 的主机名 |
+| `VLESS_PATH` | `/?ed=2560` | 可选；VLESS WS 路径，支持 `{link}` 占位符（如 `/?ed=2560&proxyip={link}`），未包含 `{link}` 时自动追加 `proxyip=<urlencoded link>` |
+| `VLESS_FP` | `chrome` | 可选；v2rayNG / Clash 的 TLS `fingerprint` / `client-fingerprint` |
 
 ## 产物说明
 
@@ -103,9 +108,22 @@ on:
 入口域名:端口#国家-住宅-01-线1$sstp://vpn:vpn@节点域名:端口
 ```
 
-- 备注中的 `#`、`$` 会被剔除，避免破坏行格式
+- 备注中的 `#`、`$`、`:`、`?`、`&`、`@`、引号、括号与逗号等 URI/YAML 敏感字符会被剔除，避免破坏行格式与客户端解析
 - 每个国家/地区有数量上限（见上表），避免订阅过大
-- 住宅出口与低延迟节点默认轮换分配 3 个不同优选入口（例如 443 与 8443 交替，后缀 `-线1` / `-线2` / `-线3`）互为备份；如需单出口只保留 1 条，可设置 `EDGE_PER_NODE=1`
+- 优选入口探活后优先使用 `443` 端口，再使用非 `443` 端口；住宅出口与低延迟节点默认轮换分配 3 个不同优选入口（后缀 `-线1` / `-线2` / `-线3`）互为备份；如需单出口只保留 1 条，可设置 `EDGE_PER_NODE=1`
+
+### v2rayNG 与 Clash（Clash Meta / Mihomo / Clash Verge）使用方式
+
+支持两种接入方式：
+
+1. **通过 edgetunnel 订阅（无需额外配置）**：
+   - 将 `https://<你的用户名>.github.io/<仓库名>/nodes.txt` 填入 edgetunnel 后台的「自定义优选 IP / 订阅」，再从 edgetunnel 导出 v2rayNG 或 Clash 订阅。
+2. **直接订阅 `v2rayng.txt` / `clash.yaml`（推荐）**：
+   - 在仓库 `Settings → Secrets and variables → Actions` 新增 Secret `VLESS_UUID`（必填，你的 VLESS UUID）；如需自定义 WS 域名或路径，可再配置 Secret `VLESS_HOST` 与 Variable `VLESS_PATH`。
+   - 重新运行工作流后会自动产出：
+     - **v2rayNG**：`https://<你的用户名>.github.io/<仓库名>/v2rayng.txt`（标准 Base64 编码的 `vless://` 订阅）
+     - **Clash Meta / Mihomo / Clash Verge**：`https://<你的用户名>.github.io/<仓库名>/clash.yaml`（含 `🚀 节点选择`、`♻️ 自动选择` 与 `🇰🇷 韩国节点` / `🇺🇸 美国节点` / `🇯🇵 日本节点` 测速分组）
+   - 直接把对应链接粘贴进 v2rayNG 或 Clash 客户端的订阅管理即可更新。
 
 ### `data.json`（schema_version = 1）
 

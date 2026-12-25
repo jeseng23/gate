@@ -476,6 +476,10 @@ class Config:
     priority_countries: tuple[str, ...] = DEFAULT_PRIORITY_COUNTRIES
     allowed_countries: tuple[str, ...] = DEFAULT_ALLOWED_COUNTRIES
     max_latency_ms: int = DEFAULT_MAX_LATENCY_MS
+    vless_uuid: str = ""
+    vless_host: str = ""
+    vless_path: str = "/?ed=2560"
+    vless_fp: str = "chrome"
 
     @classmethod
     def load(cls) -> "Config":
@@ -516,7 +520,7 @@ class Config:
             check_timeout=_env_float("CHECK_TIMEOUT", 25.0, minimum=1.0),
             deadline_s=_env_float("CHECK_DEADLINE", 1200.0, minimum=30.0),
             http_timeout=_env_float("HTTP_TIMEOUT", 60.0, minimum=5.0),
-            max_check_nodes=_env_int("MAX_CHECK_NODES", 150),
+            max_check_nodes=_env_int("MAX_CHECK_NODES", 200),
             public_dir=os.environ.get("PUBLIC_DIR", os.path.join(REPO_DIR, "public")),
             template_html=os.path.join(REPO_DIR, "web", "index.html"),
             edge_hosts=tuple(edge_hosts),
@@ -535,6 +539,10 @@ class Config:
             priority_countries=priority_countries,
             allowed_countries=allowed_countries,
             max_latency_ms=_env_int("MAX_LATENCY_MS", DEFAULT_MAX_LATENCY_MS, minimum=0),
+            vless_uuid=os.environ.get("VLESS_UUID", "").strip(),
+            vless_host=os.environ.get("VLESS_HOST", "").strip(),
+            vless_path=os.environ.get("VLESS_PATH", "").strip() or "/?ed=2560",
+            vless_fp=os.environ.get("VLESS_FP", "").strip() or "chrome",
         )
 
 
@@ -1250,7 +1258,7 @@ def _recv_http_sample(sock: socket.socket, limit: int = 4096) -> str:
 
 
 def probe_edge_hosts(endpoints: list[str], timeout: float) -> list[str]:
-    """并发探活优选入口，按延迟排序并交替排列 443 与非 443 端口，同时输出失效名单。"""
+    """并发探活优选入口，优先返回 443 端口（按延迟升序），再返回其他端口（按延迟升序）。"""
     if not endpoints:
         return []
     alive_443: list[tuple[int, str]] = []
@@ -1272,24 +1280,16 @@ def probe_edge_hosts(endpoints: list[str], timeout: float) -> list[str]:
     alive_443.sort(key=lambda x: x[0])
     alive_other.sort(key=lambda x: x[0])
 
-    interleaved: list[str] = []
-    i = j = 0
-    while i < len(alive_443) or j < len(alive_other):
-        if i < len(alive_443):
-            interleaved.append(alive_443[i][1])
-            i += 1
-        if j < len(alive_other):
-            interleaved.append(alive_other[j][1])
-            j += 1
+    ordered: list[str] = [ep for _, ep in alive_443] + [ep for _, ep in alive_other]
 
     log(
         "EDGE POOL",
-        f"真 CF 优选探活: 候选 {len(endpoints)} -> 可用 {len(interleaved)} "
-        f"(443端口 {len(alive_443)} / 其他端口 {len(alive_other)})",
+        f"真 CF 优选探活: 候选 {len(endpoints)} -> 可用 {len(ordered)} "
+        f"(443端口优先 {len(alive_443)} / 其他端口 {len(alive_other)})",
     )
     if failed:
         log("EDGE POOL", f"失效/非CF优选入口 ({len(failed)}): {', '.join(sorted(failed))}")
-    return interleaved
+    return ordered
 
 
 def resolve_edge_hosts(cfg: Config, session: requests.Session) -> tuple[list[str], int]:
@@ -1321,8 +1321,10 @@ def resolve_edge_hosts(cfg: Config, session: requests.Session) -> tuple[list[str
 # 产物
 # ---------------------------------------------------------------------------
 def sanitize_remark(text: str) -> str:
-    """备注会出现在 nodes.txt 的 `入口#备注$链接` 里，去掉分隔符与换行。"""
-    return re.sub(r"[#$\r\n]", "", text).strip() or "节点"
+    """备注会出现在 nodes.txt / v2rayNG URI / Clash YAML 中，剔除特殊字符并折叠空白。"""
+    cleaned = re.sub(r"[#$\r\n:?&@\"'`\[\]{},]", "", text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or "节点"
 
 
 def effective_country_code(node: dict[str, Any]) -> str:
@@ -1521,6 +1523,184 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _parse_nodes_lines(nodes_text: str) -> list[tuple[str, int, str, str]]:
+    """解析 nodes.txt 的每行 `entry#remark$link`，返回 (edge_host, edge_port, remark, link)。"""
+    entries: list[tuple[str, int, str, str]] = []
+    for raw_line in (nodes_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or "#" not in line:
+            continue
+        entry, rest = line.split("#", 1)
+        if "$" not in rest:
+            continue
+        remark, link = rest.split("$", 1)
+        entry = entry.strip()
+        link = link.strip()
+        if not entry or not link:
+            continue
+        edge_host, edge_port = split_host_port(entry, 443)
+        if not edge_host:
+            continue
+        entries.append((edge_host, edge_port, sanitize_remark(remark), link))
+    return entries
+
+
+def _resolve_vless_host(cfg: Config, worker_host: str) -> str:
+    raw = (cfg.vless_host or "").strip()
+    if raw:
+        if "://" in raw:
+            return urlsplit(raw).netloc or raw
+        return raw.split("/", 1)[0]
+    host = (worker_host or "").strip()
+    if host:
+        return host
+    return urlsplit(cfg.worker_base).netloc or ""
+
+
+def _build_vless_ws_path(vless_path: str, link: str) -> str:
+    base = (vless_path or "/?ed=2560").strip() or "/?ed=2560"
+    if not base.startswith("/"):
+        base = "/" + base
+    encoded_link = quote(link, safe="")
+    if "{link}" in base:
+        return base.replace("{link}", encoded_link)
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}proxyip={encoded_link}"
+
+
+def build_v2rayng_subscription(nodes_text: str, cfg: Config, worker_host: str) -> str:
+    """生成 v2rayNG 原生 Base64 VLESS 订阅文本。"""
+    uuid = (cfg.vless_uuid or "").strip()
+    if not uuid:
+        return ""
+    host = _resolve_vless_host(cfg, worker_host)
+    fp = (cfg.vless_fp or "chrome").strip() or "chrome"
+    encoded_host = quote(host, safe="")
+    encoded_fp = quote(fp, safe="")
+
+    uris: list[str] = []
+    for edge_host, edge_port, remark, link in _parse_nodes_lines(nodes_text):
+        addr = f"[{edge_host}]" if ":" in edge_host else edge_host
+        is_tls = edge_port not in NON_TLS_PORTS
+        ws_path = _build_vless_ws_path(cfg.vless_path, link)
+        encoded_path = quote(ws_path, safe="")
+        encoded_remark = quote(remark, safe="")
+        if is_tls:
+            uri = (
+                f"vless://{uuid}@{addr}:{edge_port}"
+                f"?encryption=none&security=tls&sni={encoded_host}&fp={encoded_fp}"
+                f"&type=ws&host={encoded_host}&path={encoded_path}#{encoded_remark}"
+            )
+        else:
+            uri = (
+                f"vless://{uuid}@{addr}:{edge_port}"
+                f"?encryption=none&security=none"
+                f"&type=ws&host={encoded_host}&path={encoded_path}#{encoded_remark}"
+            )
+        uris.append(uri)
+
+    if not uris:
+        return ""
+    raw_sub = "\n".join(uris) + "\n"
+    return base64.b64encode(raw_sub.encode("utf-8")).decode("ascii")
+
+
+def build_clash_yaml(nodes_text: str, cfg: Config, worker_host: str) -> str:
+    """生成 Clash Meta / Mihomo / Clash Verge 兼容的 YAML 订阅配置。"""
+    uuid = (cfg.vless_uuid or "").strip()
+    if not uuid:
+        return ""
+    host = _resolve_vless_host(cfg, worker_host)
+    fp = (cfg.vless_fp or "chrome").strip() or "chrome"
+
+    parsed = _parse_nodes_lines(nodes_text)
+    if not parsed:
+        return ""
+
+    def ystr(val: str) -> str:
+        return json.dumps(val, ensure_ascii=False)
+
+    used_names: set[str] = set()
+    proxy_names: list[str] = []
+    lines: list[str] = ["proxies:"]
+
+    for edge_host, edge_port, base_remark, link in parsed:
+        name = base_remark
+        suffix_num = 2
+        while name in used_names:
+            name = f"{base_remark}-{suffix_num}"
+            suffix_num += 1
+        used_names.add(name)
+        proxy_names.append(name)
+
+        is_tls = edge_port not in NON_TLS_PORTS
+        ws_path = _build_vless_ws_path(cfg.vless_path, link)
+
+        lines.append(f"  - name: {ystr(name)}")
+        lines.append("    type: vless")
+        lines.append(f"    server: {ystr(edge_host)}")
+        lines.append(f"    port: {edge_port}")
+        lines.append(f"    uuid: {ystr(uuid)}")
+        lines.append(f"    tls: {'true' if is_tls else 'false'}")
+        if is_tls:
+            lines.append(f"    servername: {ystr(host)}")
+            lines.append(f"    client-fingerprint: {ystr(fp)}")
+        lines.append("    network: ws")
+        lines.append("    ws-opts:")
+        lines.append(f"      path: {ystr(ws_path)}")
+        lines.append("      headers:")
+        lines.append(f"        Host: {ystr(host)}")
+        lines.append("    udp: true")
+
+    country_specs = [
+        ("🇰🇷 韩国节点", ("韩国", "KR")),
+        ("🇺🇸 美国节点", ("美国", "US")),
+        ("🇯🇵 日本节点", ("日本", "JP")),
+    ]
+    country_groups: list[tuple[str, list[str]]] = []
+    for group_name, markers in country_specs:
+        matched = [
+            n for n in proxy_names
+            if any(m in n for m in markers)
+        ]
+        if matched:
+            country_groups.append((group_name, matched))
+
+    select_members = ["♻️ 自动选择", *[g for g, _ in country_groups], *proxy_names]
+
+    lines.append("")
+    lines.append("proxy-groups:")
+    lines.append(f"  - name: {ystr('🚀 节点选择')}")
+    lines.append("    type: select")
+    lines.append("    proxies:")
+    for member in select_members:
+        lines.append(f"      - {ystr(member)}")
+
+    lines.append(f"  - name: {ystr('♻️ 自动选择')}")
+    lines.append("    type: url-test")
+    lines.append('    url: "http://www.gstatic.com/generate_204"')
+    lines.append("    interval: 300")
+    lines.append("    tolerance: 50")
+    lines.append("    proxies:")
+    for member in proxy_names:
+        lines.append(f"      - {ystr(member)}")
+
+    for group_name, matched in country_groups:
+        lines.append(f"  - name: {ystr(group_name)}")
+        lines.append("    type: url-test")
+        lines.append('    url: "http://www.gstatic.com/generate_204"')
+        lines.append("    interval: 300")
+        lines.append("    tolerance: 50")
+        lines.append("    proxies:")
+        for member in matched:
+            lines.append(f"      - {ystr(member)}")
+
+    lines.append("")
+    lines.append("rules:")
+    lines.append(f"  - {ystr('MATCH,🚀 节点选择')}")
+    return "\n".join(lines) + "\n"
+
+
 def atomic_write_text(path: str, text: str) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
@@ -1557,6 +1737,16 @@ def write_outputs(
 
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
     data["stats"]["exported_nodes"] = len([line for line in nodes_text.splitlines() if line.strip()])
+
+    if (cfg.vless_uuid or "").strip():
+        worker_host = str(data.get("worker_host") or urlsplit(cfg.worker_base).netloc or "")
+        v2rayng_text = build_v2rayng_subscription(nodes_text, cfg, worker_host)
+        clash_yaml = build_clash_yaml(nodes_text, cfg, worker_host)
+        atomic_write_text(os.path.join(cfg.public_dir, "v2rayng.txt"), v2rayng_text)
+        atomic_write_text(os.path.join(cfg.public_dir, "clash.yaml"), clash_yaml)
+        data["clients"] = {"v2rayng": "v2rayng.txt", "clash": "clash.yaml"}
+    else:
+        data["clients"] = {"v2rayng": None, "clash": None}
 
     atomic_write_text(data_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
@@ -1744,6 +1934,9 @@ def main() -> None:
         log("WEBSITE", f"生成 {_display_path(data_path)}")
         log("WEBSITE", f"生成 {_display_path(html_path)}")
         log("WEBSITE", f"生成 {_display_path(nodes_path)}")
+        if (cfg.vless_uuid or "").strip():
+            log("WEBSITE", f"生成 {_display_path(os.path.join(cfg.public_dir, 'v2rayng.txt'))}")
+            log("WEBSITE", f"生成 {_display_path(os.path.join(cfg.public_dir, 'clash.yaml'))}")
         log("USAGE", f"把 {cfg.nodes_url} 填入 edgetunnel 后台「自定义优选 IP」")
         write_step_summary(data, nodes_count, cfg)
         log("WEBSITE", "完成（GitHub Pages 部署由 workflow 执行）")
