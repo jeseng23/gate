@@ -18,12 +18,15 @@ from __future__ import annotations
 import base64
 import csv
 import io
+import ipaddress
 import json
+import math
 import os
 import re
 import socket
 import ssl
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -62,7 +65,9 @@ DEFAULT_VPNGATE_EXTRA_MIRRORS = (
     "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
 )
 DEFAULT_OPTIMAL_API = ""
-DEFAULT_PRIORITY_COUNTRIES = ("US", "KR", "JP", "SG", "HK")
+DEFAULT_PRIORITY_COUNTRIES = ("KR", "US", "JP")
+DEFAULT_ALLOWED_COUNTRIES = ("KR", "US", "JP")
+DEFAULT_MAX_LATENCY_MS = 200
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -184,15 +189,17 @@ _REMOTE_RE = re.compile(r"^remote\s+(\S+)\s+(\d+)", re.M)
 # 日志与错误
 # ---------------------------------------------------------------------------
 _section: str | None = None
+_log_lock = threading.Lock()
 
 
 def log(section: str, msg: str = "") -> None:
     global _section
-    if section != _section:
-        print(f"========== {section} ==========")
-        _section = section
-    if msg:
-        print(msg, flush=True)
+    with _log_lock:
+        if section != _section:
+            print(f"========== {section} ==========")
+            _section = section
+        if msg:
+            print(msg, flush=True)
 
 
 class ConfigError(Exception):
@@ -241,7 +248,7 @@ def _env_bool(name: str, default: bool) -> bool:
         return True
     if raw in ("0", "false", "no", "off"):
         return False
-    return default
+    raise ConfigError(f"{name} 需要是布尔值 (1/0/true/false/yes/no/on/off)，当前值：{raw!r}")
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -250,9 +257,58 @@ def _is_loopback_url(url: str) -> bool:
 
 
 def _is_ip_literal(host: str) -> bool:
-    if ":" in host:
+    try:
+        ipaddress.ip_address(host)
         return True
-    return bool(re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host))
+    except ValueError:
+        return False
+
+
+_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+
+
+def _is_valid_host(host: str) -> bool:
+    if _is_ip_literal(host):
+        return True
+    if not host or len(host) > 253:
+        return False
+    # 拒绝类似 999.999.999.999 的非法数字串
+    if re.fullmatch(r"[0-9.]+", host):
+        return False
+    return bool(_HOSTNAME_RE.fullmatch(host))
+
+
+def normalize_latency_ms(value: Any) -> int | None:
+    """将延迟归一化为正整数毫秒；无效、非数字、<=0 或非有限值返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(num):
+        return None
+    ms = int(round(num))
+    return ms if ms > 0 else None
+
+
+def is_latency_allowed(latency_ms: Any, max_latency_ms: int) -> bool:
+    """检查延迟是否严格满足 `< max_latency_ms`（`max_latency_ms <= 0` 表示不限制）。"""
+    if max_latency_ms <= 0:
+        return True
+    norm = normalize_latency_ms(latency_ms)
+    return norm is not None and 0 < norm < max_latency_ms
 
 
 def normalize_worker_base(raw: str) -> str:
@@ -317,6 +373,8 @@ def normalize_endpoint(raw: str) -> str | None:
             return None
         host = match.group(1)
         port = match.group(2) or "443"
+        if not _is_ip_literal(host):
+            return None
     else:
         colons = text.count(":")
         if colons == 0:
@@ -325,9 +383,9 @@ def normalize_endpoint(raw: str) -> str | None:
             host, port = text.rsplit(":", 1)
         else:  # 裸 IPv6
             host, port = text, "443"
-            if not re.fullmatch(r"[0-9A-Fa-f:.]+", host):
+            if not _is_ip_literal(host):
                 return None
-        if colons <= 1 and not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+        if colons <= 1 and not _is_valid_host(host):
             return None
 
     try:
@@ -416,6 +474,8 @@ class Config:
     probe_edges: bool = True
     merge_mirror: bool = True
     priority_countries: tuple[str, ...] = DEFAULT_PRIORITY_COUNTRIES
+    allowed_countries: tuple[str, ...] = DEFAULT_ALLOWED_COUNTRIES
+    max_latency_ms: int = DEFAULT_MAX_LATENCY_MS
 
     @classmethod
     def load(cls) -> "Config":
@@ -443,6 +503,11 @@ class Config:
         else:
             priority_countries = DEFAULT_PRIORITY_COUNTRIES
 
+        if "ALLOWED_COUNTRIES" in os.environ:
+            allowed_countries = parse_country_codes(os.environ["ALLOWED_COUNTRIES"])
+        else:
+            allowed_countries = DEFAULT_ALLOWED_COUNTRIES
+
         return cls(
             vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API),
             vpngate_mirror=os.environ.get("VPNGATE_MIRROR", DEFAULT_VPNGATE_MIRROR),
@@ -468,6 +533,8 @@ class Config:
             probe_edges=_env_bool("PROBE_EDGES", True),
             merge_mirror=_env_bool("MERGE_MIRROR", True),
             priority_countries=priority_countries,
+            allowed_countries=allowed_countries,
+            max_latency_ms=_env_int("MAX_LATENCY_MS", DEFAULT_MAX_LATENCY_MS, minimum=0),
         )
 
 
@@ -579,7 +646,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
     lines = [ln for ln in text.splitlines() if ln.strip()]
     header_idx = None
     for i, line in enumerate(lines):
-        if line.lstrip("#").startswith("HostName"):
+        if line.lstrip("#").lower().startswith("hostname"):
             header_idx = i
             break
     if header_idx is None:
@@ -632,6 +699,10 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
             raw = cell(index)
             return int(raw) if raw.isdigit() else None
 
+        ping_val = to_int(idx_ping)
+        if ping_val is not None and ping_val <= 0:
+            ping_val = None
+
         rows.append(
             {
                 "host": host,
@@ -639,7 +710,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
                 "country_long": cell(idx_long),
                 "country_short": cell(idx_short),
                 "config_b64": cell(idx_config),
-                "ping": to_int(idx_ping),
+                "ping": ping_val,
                 "score": to_int(idx_score),
             }
         )
@@ -670,6 +741,10 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
             except (TypeError, ValueError):
                 return None
 
+        ping_val = as_int("ping")
+        if ping_val is not None and ping_val <= 0:
+            ping_val = None
+
         rows.append(
             {
                 "host": host,
@@ -683,7 +758,7 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
                 "config_b64": str(
                     server.get("openvpn_configdata_base64") or server.get("config_b64") or ""
                 ).strip(),
-                "ping": as_int("ping"),
+                "ping": ping_val,
                 "score": as_int("score"),
             }
         )
@@ -753,6 +828,14 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
             )
         )
     return nodes
+
+
+def filter_nodes_by_country(nodes: Iterable[Node], allowed_countries: Iterable[str]) -> list[Node]:
+    """按国家/地区白名单预过滤节点；白名单为空时保留全部。"""
+    allowed = {(c or "").strip().upper() for c in allowed_countries if (c or "").strip()}
+    if not allowed:
+        return list(nodes)
+    return [n for n in nodes if (n.country_code or "").strip().upper() in allowed]
 
 
 def dedupe_nodes(nodes: Iterable[Node]) -> list[Node]:
@@ -885,23 +968,31 @@ def _check_once(
             return result
 
         payload = response.json()
+        if not isinstance(payload, dict):
+            result["error"] = "invalid JSON payload"
+            result["worker_error"] = True
+            return result
+
         success = bool(payload.get("success"))
         result["success"] = success
         result["status"] = "success" if success else "failed"
-        result["latency_ms"] = payload.get("responseTime")
+        result["latency_ms"] = normalize_latency_ms(payload.get("responseTime"))
         result["colo"] = payload.get("colo")
         result["error"] = None if success else (
             payload.get("error") or payload.get("message") or "check failed"
         )
 
-        exit_info = payload.get("exit") or {}
+        raw_exit = payload.get("exit")
+        exit_info = raw_exit if isinstance(raw_exit, dict) else {}
         if success and exit_info:
-            asn = exit_info.get("asn") or {}
+            raw_asn = exit_info.get("asn")
+            asn = raw_asn if isinstance(raw_asn, dict) else {}
             org = str(asn.get("org") or asn.get("name") or "")
+            exit_cc = str(exit_info.get("country_code") or "").strip().upper() or None
             result["exit"] = {
                 "ip": exit_info.get("ip"),
                 "country": exit_info.get("country"),
-                "country_code": exit_info.get("country_code"),
+                "country_code": exit_cc,
                 "city": exit_info.get("city"),
                 "continent": exit_info.get("continent"),
                 "asn": asn.get("asn"),
@@ -961,7 +1052,13 @@ def check_one(
         if stop_event is not None and stop_event.is_set():
             break
         if retry_delay > 0:
-            time.sleep(retry_delay)
+            if stop_event is not None:
+                if stop_event.wait(retry_delay):
+                    break
+            else:
+                time.sleep(retry_delay)
+        if stop_event is not None and stop_event.is_set():
+            break
         attempts += 1
         result = _check_once(node, session, worker_base, timeout)
         if result.get("rate_limited") and stop_event is not None:
@@ -974,7 +1071,7 @@ def check_one(
 
 def check_all(
     nodes: list[Node],
-    session: requests.Session,
+    session: requests.Session | None,
     cfg: Config,
 ) -> tuple[list[dict[str, Any]], int]:
     """并发检测；返回 (结果列表, 因整体超时未完成的数量)。"""
@@ -982,21 +1079,42 @@ def check_all(
     deadline = time.monotonic() + cfg.deadline_s
     retries = 0 if _is_loopback_url(cfg.worker_base) else cfg.check_retries
     stop_event = threading.Event()
+    use_thread_local = isinstance(session, requests.Session)
+    thread_local = threading.local()
+    created_sessions: list[requests.Session] = []
+    sessions_lock = threading.Lock()
+
+    def get_worker_session() -> requests.Session | None:
+        if not use_thread_local:
+            return session
+        local_sess = getattr(thread_local, "session", None)
+        if local_sess is None:
+            local_sess = make_session(pool_size=2, retries=0)
+            thread_local.session = local_sess
+            with sessions_lock:
+                created_sessions.append(local_sess)
+        return local_sess
+
+    def run_one(node: Node) -> dict[str, Any]:
+        return check_one(
+            node, get_worker_session(), cfg.worker_base, cfg.check_timeout, retries, 1.5, stop_event
+        )
+
     pool = ThreadPoolExecutor(max_workers=cfg.concurrency)
-    futures = {
-        pool.submit(
-            check_one, node, session, cfg.worker_base, cfg.check_timeout, retries, 1.5, stop_event
-        ): node
-        for node in nodes
-    }
+    futures = {pool.submit(run_one, node): node for node in nodes}
     pending = set(futures)
     timed_out = 0
+    rate_limited_triggered = False
     try:
         try:
             for future in as_completed(pending, timeout=max(0.1, deadline - time.monotonic())):
                 pending.discard(future)
-                results.append(future.result())
+                res = future.result()
+                if res.get("rate_limited"):
+                    rate_limited_triggered = True
+                results.append(res)
         except TimeoutError:
+            stop_event.set()
             log("CLOUDFLARE WORKER", f"整体检测超时（{cfg.deadline_s:.0f}s），未完成的节点按失败处理")
 
         for future in pending:
@@ -1032,8 +1150,13 @@ def check_all(
     finally:
         # 超时不阻塞等待残留请求，直接取消未开始的任务
         pool.shutdown(wait=not bool(pending), cancel_futures=True)
+        for sess in created_sessions:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
 
-    if stop_event.is_set():
+    if rate_limited_triggered:
         log("CLOUDFLARE WORKER", "检测到 HTTP 429 限流，已自动熔断剩余检测以保护免费额度")
     return results, timed_out
 
@@ -1087,8 +1210,10 @@ def probe_one_edge(endpoint: str, timeout: float) -> tuple[str, int, bool, int |
             sock.settimeout(timeout)
             if port not in NON_TLS_PORTS:
                 ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
+                if is_ip:
+                    # 裸 IP 入口无法匹配域名证书，仅对 IP 字面量关闭证书主机名校验
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
                 with ctx.wrap_socket(sock, server_hostname=sni) as tls_sock:
                     tls_sock.sendall(req)
                     raw = _recv_http_sample(tls_sock)
@@ -1110,20 +1235,18 @@ def probe_one_edge(endpoint: str, timeout: float) -> tuple[str, int, bool, int |
 
 
 def _recv_http_sample(sock: socket.socket, limit: int = 4096) -> str:
-    chunks: list[bytes] = []
-    received = 0
-    while received < limit:
+    buf = bytearray()
+    while len(buf) < limit:
         try:
-            data = sock.recv(min(2048, limit - received))
+            data = sock.recv(min(2048, limit - len(buf)))
         except socket.timeout:
             break
         if not data:
             break
-        chunks.append(data)
-        received += len(data)
-        if b"colo=" in data.lower():
+        buf.extend(data)
+        if b"colo=" in buf.lower():
             break
-    return b"".join(chunks).decode("utf-8", errors="ignore")
+    return bytes(buf).decode("utf-8", errors="ignore")
 
 
 def probe_edge_hosts(endpoints: list[str], timeout: float) -> list[str]:
@@ -1193,17 +1316,33 @@ def resolve_edge_hosts(cfg: Config, session: requests.Session) -> tuple[list[str
     return combined, total_candidates
 
 
-def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]:
-    active, _ = resolve_edge_hosts(cfg, session)
-    return active
-
-
 # ---------------------------------------------------------------------------
 # 产物
 # ---------------------------------------------------------------------------
 def sanitize_remark(text: str) -> str:
     """备注会出现在 nodes.txt 的 `入口#备注$链接` 里，去掉分隔符与换行。"""
     return re.sub(r"[#$\r\n]", "", text).strip() or "节点"
+
+
+def effective_country_code(node: dict[str, Any]) -> str:
+    """优先使用 Worker 实测出口国家代码，缺失时回退到节点上报国家代码。"""
+    exit_info = node.get("exit")
+    if isinstance(exit_info, dict):
+        exit_code = str(exit_info.get("country_code") or "").strip().upper()
+        if exit_code:
+            return exit_code
+    code = str(node.get("country_code") or "").strip().upper()
+    return code or "??"
+
+
+def effective_country_name(node: dict[str, Any], code: str) -> str:
+    exit_info = node.get("exit")
+    if isinstance(exit_info, dict):
+        exit_code = str(exit_info.get("country_code") or "").strip().upper()
+        exit_name = str(exit_info.get("country") or "").strip()
+        if exit_name and (not exit_code or exit_code == code):
+            return exit_name
+    return str(node.get("country") or "").strip() or COUNTRY_ZH.get(code) or code
 
 
 def build_outputs(
@@ -1217,12 +1356,34 @@ def build_outputs(
     edge_total: int = 0,
     edge_alive: int = 0,
     worker_requests: int = 0,
+    allowed_countries: Iterable[str] = (),
+    max_latency_ms: int = 0,
 ) -> dict[str, Any]:
-    available = [r for r in results if r.get("success")]
+    allowed_list = tuple(parse_country_codes(",".join(allowed_countries)))
+    allowed_set = set(allowed_list)
+
+    raw_available = [r for r in results if r.get("success")]
+    available: list[dict[str, Any]] = []
+    filtered_country = 0
+    filtered_latency = 0
+
+    for node in raw_available:
+        code = effective_country_code(node)
+        if allowed_set and code not in allowed_set:
+            filtered_country += 1
+            continue
+        norm_latency = normalize_latency_ms(node.get("latency_ms"))
+        if max_latency_ms > 0 and not is_latency_allowed(norm_latency, max_latency_ms):
+            filtered_latency += 1
+            continue
+        cleaned = dict(node)
+        cleaned["latency_ms"] = norm_latency
+        available.append(cleaned)
+
     countries: dict[str, dict[str, Any]] = {}
     for node in available:
-        code = (node.get("country_code") or "").upper() or "??"
-        name = node.get("country") or COUNTRY_ZH.get(code) or code
+        code = effective_country_code(node)
+        name = effective_country_name(node, code)
         group = countries.setdefault(
             code, {"code": code, "name": name, "count": 0, "residential": 0, "datacenter": 0, "unknown": 0, "nodes": []}
         )
@@ -1236,15 +1397,22 @@ def build_outputs(
         group["datacenter"] = sum(1 for n in group["nodes"] if n.get("residential") == "datacenter")
         group["unknown"] = group["count"] - group["residential"] - group["datacenter"]
         group["nodes"].sort(
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0)
+            key=lambda n: (
+                n.get("residential") != "residential",
+                normalize_latency_ms(n.get("latency_ms")) is None,
+                normalize_latency_ms(n.get("latency_ms")) or 0,
+            )
         )
 
     stats = {
         "raw_nodes": raw_count,
         "sstp_nodes": sstp_count,
         "checked": len(results),
+        "checked_success": len(raw_available),
         "success": len(available),
-        "failed": len(results) - len(available),
+        "failed": len(results) - len(raw_available),
+        "filtered_country": filtered_country,
+        "filtered_latency": filtered_latency,
         "worker_errors": sum(1 for r in results if r.get("worker_error")),
         "worker_requests": worker_requests,
         "timed_out": timed_out,
@@ -1261,6 +1429,10 @@ def build_outputs(
         "source": source,
         "worker_host": worker_host,
         "duration_s": round(duration_s, 1),
+        "filters": {
+            "allowed_countries": list(allowed_list),
+            "max_latency_ms": max_latency_ms,
+        },
         "stats": stats,
         "countries": countries,
     }
@@ -1286,7 +1458,11 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         name = COUNTRY_ZH.get(code) or group.get("name") or code
         nodes = sorted(
             group["nodes"],
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
+            key=lambda n: (
+                n.get("residential") != "residential",
+                normalize_latency_ms(n.get("latency_ms")) is None,
+                normalize_latency_ms(n.get("latency_ms")) or 0,
+            ),
         )
         residential = [n for n in nodes if n.get("residential") == "residential"]
         others = [n for n in nodes if n.get("residential") != "residential"]
@@ -1311,7 +1487,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             counters[kind_key] += 1
             kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
 
-            latency = node.get("latency_ms")
+            latency = normalize_latency_ms(node.get("latency_ms"))
             is_fast = latency is not None and latency <= cfg.fast_latency_ms
             copies = cfg.edge_per_node if (kind_key == "residential" or is_fast) else 1
             copies = max(1, min(copies, len(edge_hosts)))
@@ -1347,10 +1523,27 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
 def atomic_write_text(path: str, text: str) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
-    temp_path = f"{path}.tmp-{os.getpid()}"
-    with open(temp_path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(text)
-    os.replace(temp_path, path)
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=directory,
+            prefix=f".{os.path.basename(path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temp_path = handle.name
+            handle.write(text)
+        os.replace(temp_path, path)
+    except BaseException:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        raise
 
 
 def write_outputs(
@@ -1374,8 +1567,8 @@ def write_outputs(
             "<!doctype html><html><head><meta charset='utf-8'><title>VPN Gate SSTP</title></head>"
             "<body><h1>VPN Gate SSTP 节点</h1><pre id='out'>加载中…</pre></body>"
             "<script>fetch('data.json').then(r=>r.json())"
-            ".then(d=>out.textContent=JSON.stringify(d.stats,null,2))"
-            ".catch(e=>out.textContent='加载失败: '+e)</script></html>"
+            ".then(d=>document.getElementById('out').textContent=JSON.stringify(d.stats,null,2))"
+            ".catch(e=>document.getElementById('out').textContent='加载失败: '+e)</script></html>"
         )
     atomic_write_text(html_path, html)
     atomic_write_text(nodes_path, nodes_text)
@@ -1389,12 +1582,17 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
     stats = data["stats"]
     worker_reqs = stats.get("worker_requests", 0)
     quota_pct = (worker_reqs / CF_FREE_DAILY_REQUESTS) * 100
+    filters = data.get("filters") or {}
+    allowed_label = ",".join(filters.get("allowed_countries") or ()) or "不限"
+    max_lat = filters.get("max_latency_ms") or 0
+    lat_label = f"<{max_lat}ms" if max_lat > 0 else "不限"
     rows = [
         "| 指标 | 数值 |\n| :--- | ---: |\n",
+        f"| 过滤规则 | 国家: {allowed_label} / 延迟: {lat_label} |\n",
         f"| 原始节点 | {stats['raw_nodes']} |\n",
         f"| SSTP 候选 | {stats['sstp_nodes']} |\n",
         f"| 已检测 | {stats['checked']} |\n",
-        f"| 可用出口 | {stats['success']} |\n",
+        f"| 可用出口（过滤后） | {stats['success']}（过滤国家 {stats.get('filtered_country', 0)} / 延迟 {stats.get('filtered_latency', 0)}）|\n",
         f"| 失败 | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
         f"| Worker 请求消耗 | {worker_reqs}（占免费日额 {quota_pct:.2f}%）|\n",
         f"| 国家/地区 | {stats['countries']} |\n",
@@ -1438,10 +1636,13 @@ def main() -> None:
     ):
         log("CONFIG", f"检测地址: {cfg.worker_base.rsplit('?', 1)[0]}?sstp=***")
         priority_label = ",".join(cfg.priority_countries) if cfg.priority_countries else "不限"
+        allowed_label = ",".join(cfg.allowed_countries) if cfg.allowed_countries else "不限"
+        latency_label = f"<{cfg.max_latency_ms}ms" if cfg.max_latency_ms > 0 else "不限"
         log(
             "CONFIG",
             f"并发 {cfg.concurrency}, 重试 {cfg.check_retries}, 单节点超时 {cfg.check_timeout}s, "
-            f"检测上限 {cfg.max_check_nodes or '不限'}, 优先国家 {priority_label}, 优质节点入口倍数 x{cfg.edge_per_node}",
+            f"检测上限 {cfg.max_check_nodes or '不限'}, 允许国家 {allowed_label}, 延迟上限 {latency_label}, "
+            f"优先国家 {priority_label}, 优质节点入口倍数 x{cfg.edge_per_node}",
         )
 
         rows, source = fetch_vpngate(cfg, api_session)
@@ -1454,7 +1655,16 @@ def main() -> None:
         if sstp_count == 0:
             die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
-        unique_nodes = prioritize(dedupe_nodes(sstp_nodes), cfg.priority_countries)
+        filtered_sstp = filter_nodes_by_country(sstp_nodes, cfg.allowed_countries)
+        if cfg.allowed_countries:
+            log(
+                "VPN GATE",
+                f"按允许国家 ({allowed_label}) 预过滤 SSTP 候选: {sstp_count} -> {len(filtered_sstp)}",
+            )
+            if not filtered_sstp:
+                die("VPN GATE", f"允许国家 ({allowed_label}) 下没有可用的 SSTP(TCP) 候选节点")
+
+        unique_nodes = prioritize(dedupe_nodes(filtered_sstp), cfg.priority_countries)
         total_unique = len(unique_nodes)
         if cfg.max_check_nodes > 0 and total_unique > cfg.max_check_nodes:
             unique_nodes = unique_nodes[: cfg.max_check_nodes]
@@ -1513,7 +1723,17 @@ def main() -> None:
             edge_total=edge_total,
             edge_alive=edge_alive,
             worker_requests=worker_requests,
+            allowed_countries=cfg.allowed_countries,
+            max_latency_ms=cfg.max_latency_ms,
         )
+
+        if data["stats"]["success"] == 0:
+            die(
+                "RESULT",
+                f"过滤后无符合条件（国家: {allowed_label}, 延迟: {latency_label}）的可用节点，"
+                f"已过滤国家 {data['stats']['filtered_country']} 个、延迟 {data['stats']['filtered_latency']} 个，"
+                "本次不发布（保留上一次产物）",
+            )
 
         data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
         nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
