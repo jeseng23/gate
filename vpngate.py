@@ -1228,7 +1228,10 @@ def probe_one_edge(endpoint: str, timeout: float) -> tuple[str, int, bool, int |
         )
         if not is_cf:
             return endpoint, port, False, None
-        ms = int((time.monotonic() - t0) * 1000)
+        elapsed = time.monotonic() - t0
+        if elapsed >= timeout:
+            return endpoint, port, False, None
+        ms = int(elapsed * 1000)
         return endpoint, port, True, ms
     except Exception:  # noqa: BLE001
         return endpoint, port, False, None
@@ -1237,10 +1240,7 @@ def probe_one_edge(endpoint: str, timeout: float) -> tuple[str, int, bool, int |
 def _recv_http_sample(sock: socket.socket, limit: int = 4096) -> str:
     buf = bytearray()
     while len(buf) < limit:
-        try:
-            data = sock.recv(min(2048, limit - len(buf)))
-        except socket.timeout:
-            break
+        data = sock.recv(min(2048, limit - len(buf)))
         if not data:
             break
         buf.extend(data)
@@ -1312,7 +1312,8 @@ def resolve_edge_hosts(cfg: Config, session: requests.Session) -> tuple[list[str
         probed = probe_edge_hosts(combined, cfg.edge_probe_timeout)
         if probed:
             return probed, total_candidates
-        log("EDGE POOL", "探活全部失败，回退使用原始合并列表")
+        log("EDGE POOL", "所有优选入口探活均失败或超时，拒绝添加未通过探活的入口")
+        return [], total_candidates
     return combined, total_candidates
 
 
@@ -1709,6 +1710,8 @@ def main() -> None:
             )
 
         edge_hosts, edge_total = resolve_edge_hosts(cfg, api_session)
+        if not edge_hosts:
+            die("EDGE POOL", "所有优选入口探活均失败或超时，本次不发布（保留上一次产物）")
         edge_alive = len(edge_hosts)
 
         worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
