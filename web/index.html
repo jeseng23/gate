@@ -86,6 +86,8 @@
     }
     .pill.res { color: #1a7f37; border-color: #b7e4c7; background: #eefbf1; }
     .pill.dc { color: #9a6700; border-color: #f0d69a; background: #fff8e5; }
+    .pill.fast { color: #0969da; border-color: #b6e3ff; background: #ddf4ff; }
+    .toolbar-sep { width: 1px; height: 22px; background: #d0d7de; margin: 0 2px; }
     .node {
       display: flex;
       flex-wrap: wrap;
@@ -102,6 +104,19 @@
     .empty { color: #656d76; text-align: center; padding: 40px 0; }
     footer { margin-top: 24px; color: #656d76; font-size: 12px; }
     footer code { background: #eef1f4; padding: 1px 6px; border-radius: 6px; }
+    .sub-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      background: #fff;
+      border: 1px solid #d0d7de;
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin: 12px 0;
+      font-size: 13px;
+    }
+    .sub-bar .muted { margin-right: 4px; }
     .toast {
       position: fixed;
       left: 50%;
@@ -135,13 +150,26 @@
 
     <div class="stats" id="stats"></div>
 
+    <div class="sub-bar" id="client-subs">
+      <span class="muted">订阅直链：</span>
+      <a class="btn" href="nodes.txt" target="_blank" rel="noopener">nodes.txt (edgetunnel)</a>
+      <button type="button" id="copy-nodes-url">复制 edgetunnel 订阅</button>
+    </div>
+
     <div class="toolbar">
       <input id="search" type="search" placeholder="搜索主机 / 国家 / 运营商，例如 japan、ntt" />
-      <button data-filter="all" class="active">全部</button>
+      <button data-country="all" class="active">全部国家</button>
+      <button data-country="KR">韩国 KR</button>
+      <button data-country="US">美国 US</button>
+      <button data-country="JP">日本 JP</button>
+      <span class="toolbar-sep" aria-hidden="true"></span>
+      <button data-filter="all" class="active">全部类型</button>
       <button data-filter="residential">住宅</button>
       <button data-filter="datacenter">机房</button>
       <button data-filter="unknown">未识别</button>
-      <button id="copy-all">复制全部链接</button>
+      <button id="toggle-low-latency" title="仅显示实测延迟严格小于 200ms 的节点">&lt; 200ms</button>
+      <span class="toolbar-sep" aria-hidden="true"></span>
+      <button id="copy-all">复制当前链接</button>
       <a class="btn" href="nodes.txt" download="nodes.txt">下载 nodes.txt</a>
       <button id="refresh">刷新</button>
     </div>
@@ -159,7 +187,15 @@
     (function () {
       'use strict';
 
-      var state = { data: null, filter: 'all', keyword: '', timer: null, toastTimer: null };
+      var state = {
+        data: null,
+        filter: 'all',
+        country: 'all',
+        lowLatencyOnly: false,
+        keyword: '',
+        timer: null,
+        toastTimer: null
+      };
 
       function esc(value) {
         return String(value == null ? '' : value)
@@ -179,9 +215,14 @@
       }
 
       function copyText(text) {
+        if (!text) {
+          toast('当前没有可复制的节点');
+          return;
+        }
+        var lineCount = text.split('\n').filter(function (ln) { return ln.length > 0; }).length;
         if (navigator.clipboard && window.isSecureContext) {
           navigator.clipboard.writeText(text).then(function () {
-            toast('已复制 ' + text.split('\n').length + ' 行');
+            toast('已复制 ' + lineCount + ' 行');
           }, function () { toast('复制失败，请手动选择'); });
           return;
         }
@@ -193,7 +234,7 @@
         area.select();
         try {
           document.execCommand('copy');
-          toast('已复制 ' + text.split('\n').length + ' 行');
+          toast('已复制 ' + lineCount + ' 行');
         } catch (err) {
           toast('复制失败，请手动选择');
         }
@@ -226,16 +267,59 @@
         document.getElementById('stats').innerHTML = items.map(function (it) {
           return statCard(it[0], it[1]);
         }).join('');
+        var filterMeta = '';
+        if (d.filters) {
+          var fc = (d.filters.allowed_countries && d.filters.allowed_countries.length)
+            ? d.filters.allowed_countries.join('/')
+            : '不限国家';
+          var fl = d.filters.max_latency_ms > 0 ? '<' + d.filters.max_latency_ms + 'ms' : '不限延迟';
+          filterMeta = '｜规则：' + fc + ' · ' + fl;
+        }
         document.getElementById('meta').textContent =
           '最后更新：' + (d.generated_at || '未知') +
           '｜数据源：' + (d.source || '未知') +
-          '｜Worker：' + (d.worker_host || '未知');
-        document.getElementById('sub-url').textContent =
-          location.origin + location.pathname.replace(/[^/]*$/, '') + 'nodes.txt';
+          '｜Worker：' + (d.worker_host || '未知') +
+          filterMeta;
+        var baseUrl = location.origin + location.pathname.replace(/[^/]*$/, '');
+        var nodesUrl = baseUrl + 'nodes.txt';
+        document.getElementById('sub-url').textContent = nodesUrl;
+
+        var subBar = document.getElementById('client-subs');
+        if (subBar) {
+          var clients = d.clients || {};
+          var barHtml =
+            '<span class="muted">订阅直链：</span>' +
+            '<a class="btn" href="nodes.txt" target="_blank" rel="noopener">nodes.txt (edgetunnel)</a>' +
+            '<button type="button" data-copy-url="' + esc(nodesUrl) + '">复制 edgetunnel</button>';
+          if (clients.v2rayng) {
+            var v2Url = baseUrl + clients.v2rayng;
+            barHtml +=
+              '<a class="btn" href="' + esc(clients.v2rayng) + '" target="_blank" rel="noopener">v2rayng.txt (v2rayNG)</a>' +
+              '<button type="button" data-copy-url="' + esc(v2Url) + '">复制 v2rayNG</button>';
+          }
+          if (clients.clash) {
+            var clashUrl = baseUrl + clients.clash;
+            barHtml +=
+              '<a class="btn" href="' + esc(clients.clash) + '" target="_blank" rel="noopener">clash.yaml (Clash)</a>' +
+              '<button type="button" data-copy-url="' + esc(clashUrl) + '">复制 Clash</button>';
+          }
+          subBar.innerHTML = barHtml;
+          subBar.querySelectorAll('button[data-copy-url]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              copyText(btn.getAttribute('data-copy-url'));
+            });
+          });
+        }
       }
 
       function nodeMatches(node, country) {
+        var countryCode = String(country.code || '').toUpperCase();
+        if (state.country !== 'all' && countryCode !== state.country) return false;
         if (state.filter !== 'all' && node.residential !== state.filter) return false;
+        if (state.lowLatencyOnly) {
+          var lat = typeof node.latency_ms === 'number' ? node.latency_ms : Number(node.latency_ms);
+          if (!isFinite(lat) || lat <= 0 || lat >= 200) return false;
+        }
         if (!state.keyword) return true;
         var text = [
           node.host, node.port, country.code, country.name,
@@ -255,31 +339,42 @@
 
         var html = '';
         var total = 0;
+        var displayedLinks = [];
+        var allCount = 0;
         groups.forEach(function (g) {
+          allCount += (g.nodes || []).length;
           var nodes = (g.nodes || []).filter(function (n) { return nodeMatches(n, g); });
           if (!nodes.length) return;
           total += nodes.length;
+          var resCount = nodes.filter(function (n) { return n.residential === 'residential'; }).length;
+          var dcCount = nodes.filter(function (n) { return n.residential === 'datacenter'; }).length;
           var name = g.name || g.code || '未知';
           html += '<section class="country"><div class="country-head">' +
             '<strong>' + esc(name) + '</strong>' +
             '<span class="pill">' + esc(g.code || '??') + '</span>' +
             '<span class="pill">共 ' + esc(nodes.length) + ' 个</span>' +
-            '<span class="pill res">住宅 ' + esc(g.residential || 0) + '</span>' +
-            '<span class="pill dc">机房 ' + esc(g.datacenter || 0) + '</span>' +
+            '<span class="pill res">住宅 ' + esc(resCount) + '</span>' +
+            '<span class="pill dc">机房 ' + esc(dcCount) + '</span>' +
             '</div>';
           nodes.forEach(function (n) {
+            var link = 'sstp://vpn:vpn@' + n.host + ':' + n.port;
+            displayedLinks.push(link);
             var kind = n.residential === 'residential' ? '住宅'
               : (n.residential === 'datacenter' ? '机房' : '未知');
-            var latency = n.latency_ms != null ? esc(n.latency_ms) + ' ms' : '—';
+            var hasLat = n.latency_ms != null && isFinite(Number(n.latency_ms)) && Number(n.latency_ms) > 0;
+            var latNum = hasLat ? Number(n.latency_ms) : null;
+            var latHtml = hasLat
+              ? '<span class="' + (latNum < 200 ? 'pill fast' : 'muted') + '">' + esc(latNum) + ' ms</span>'
+              : '<span class="muted">—</span>';
             var org = n.exit && n.exit.org ? esc(n.exit.org) : '';
             var exitCountry = n.exit && n.exit.country ? esc(n.exit.country) : '';
             html += '<div class="node">' +
               '<span class="host">' + esc(n.host) + ':' + esc(n.port) + '</span>' +
               '<span class="pill ' + (n.residential === 'residential' ? 'res' : (n.residential === 'datacenter' ? 'dc' : '')) + '">' + kind + '</span>' +
-              '<span class="muted">' + latency + '</span>' +
+              latHtml +
               (exitCountry ? '<span class="muted">出口 ' + exitCountry + '</span>' : '') +
               (org ? '<span class="muted grow">' + org + '</span>' : '<span class="grow"></span>') +
-              '<button class="copy" data-link="' + esc('sstp://vpn:vpn@' + n.host + ':' + n.port) + '">复制</button>' +
+              '<button class="copy" data-link="' + esc(link) + '">复制</button>' +
               '</div>';
           });
           html += '</section>';
@@ -296,20 +391,14 @@
           });
         });
 
-        var allLinks = [];
-        groups.forEach(function (g) {
-          (g.nodes || []).forEach(function (n) {
-            allLinks.push('sstp://vpn:vpn@' + n.host + ':' + n.port);
-          });
-        });
-        document.getElementById('copy-all').onclick = function () { copyText(allLinks.join('\n')); };
+        document.getElementById('copy-all').onclick = function () { copyText(displayedLinks.join('\n')); };
         document.getElementById('foot').textContent =
-          '当前显示 ' + total + ' 个节点；共 ' + allLinks.length + ' 个可用节点，每 5 分钟自动刷新。';
+          '当前显示 ' + total + ' 个节点；共 ' + allCount + ' 个可用节点，每 5 分钟自动刷新。';
       }
 
-      function load() {
+      function load(manual) {
         var url = 'data.json?ts=' + Date.now();
-        fetch(url, { cache: 'no-store' })
+        return fetch(url, { cache: 'no-store' })
           .then(function (res) {
             if (!res.ok) throw new Error('HTTP ' + res.status);
             return res.json();
@@ -317,21 +406,34 @@
           .then(function (data) {
             var same = state.data && state.data.generated_at === data.generated_at;
             state.data = data;
-            if (!same) {
+            if (!same || manual) {
               renderStats();
               render();
             }
+            if (manual) toast('已刷新');
           })
           .catch(function (err) {
             document.getElementById('list').innerHTML =
               '<div class="empty">数据加载失败：' + esc(err.message) +
               '<br /><br />若刚部署完成，请等待 1–2 分钟后刷新。</div>';
+            if (manual) toast('刷新失败：' + err.message);
           });
       }
 
       document.getElementById('search').addEventListener('input', function (e) {
         state.keyword = String(e.target.value || '').trim().toLowerCase();
         render();
+      });
+
+      document.querySelectorAll('.toolbar button[data-country]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.querySelectorAll('.toolbar button[data-country]').forEach(function (b) {
+            b.classList.remove('active');
+          });
+          btn.classList.add('active');
+          state.country = btn.getAttribute('data-country');
+          render();
+        });
       });
 
       document.querySelectorAll('.toolbar button[data-filter]').forEach(function (btn) {
@@ -345,13 +447,18 @@
         });
       });
 
-      document.getElementById('refresh').addEventListener('click', function () {
-        load();
-        toast('已刷新');
+      document.getElementById('toggle-low-latency').addEventListener('click', function () {
+        state.lowLatencyOnly = !state.lowLatencyOnly;
+        this.classList.toggle('active', state.lowLatencyOnly);
+        render();
       });
 
-      load();
-      state.timer = setInterval(load, 5 * 60 * 1000);
+      document.getElementById('refresh').addEventListener('click', function () {
+        load(true);
+      });
+
+      load(false);
+      state.timer = setInterval(function () { load(false); }, 5 * 60 * 1000);
     })();
   </script>
 </body>

@@ -79,6 +79,13 @@ def test_normalize_worker_empty_raises():
         vpngate.normalize_worker_base("")
 
 
+def test_config_load_default_max_check_nodes(monkeypatch):
+    monkeypatch.setenv("CHECK_WORKER", "https://abc.workers.dev/check?sstp=vpn:vpn@")
+    monkeypatch.delenv("MAX_CHECK_NODES", raising=False)
+    cfg = vpngate.Config.load()
+    assert cfg.max_check_nodes == 200
+
+
 # ---------------------------------------------------------------------------
 # 端点归一化（含 IPv6）
 # ---------------------------------------------------------------------------
@@ -355,7 +362,7 @@ def test_check_one_retries_and_recovers(monkeypatch):
     assert calls["count"] == 2
 
 
-def test_probe_edge_hosts_sorts_and_interleaves(monkeypatch):
+def test_probe_edge_hosts_prioritizes_443_before_other_ports(monkeypatch):
     mapping = {
         "slow.443:443": ("slow.443:443", 443, True, 300),
         "fast.443:443": ("fast.443:443", 443, True, 40),
@@ -365,7 +372,7 @@ def test_probe_edge_hosts_sorts_and_interleaves(monkeypatch):
     }
     monkeypatch.setattr(vpngate, "probe_one_edge", lambda ep, timeout: mapping[ep])
     result = vpngate.probe_edge_hosts(list(mapping.keys()), 2.0)
-    assert result == ["fast.443:443", "fast.8443:8443", "slow.443:443", "slow.8443:8443"]
+    assert result == ["fast.443:443", "slow.443:443", "fast.8443:8443", "slow.8443:8443"]
 
 
 def test_probe_one_edge_validates_cf_trace_and_rejects_403(monkeypatch):
@@ -514,4 +521,465 @@ def test_atomic_write_text(tmp_path):
     target = tmp_path / "out" / "nodes.txt"
     vpngate.atomic_write_text(str(target), "line1\nline2\n")
     assert target.read_text(encoding="utf-8") == "line1\nline2\n"
-    assert list(target.parent.glob("*.tmp-*")) == []
+    assert list(target.parent.glob("*.tmp")) == []
+
+
+# ---------------------------------------------------------------------------
+# KR / US / JP + < 200ms 过滤与审计修复
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (1, 1),
+        (199, 199),
+        (199.4, 199),
+        (200, 200),
+        ("120", 120),
+        (" 199.6 ", 200),
+        (0, None),
+        (-1, None),
+        ("-50", None),
+        (None, None),
+        (True, None),
+        (False, None),
+        ("abc", None),
+        ("", None),
+        (float("inf"), None),
+        (float("nan"), None),
+    ],
+)
+def test_normalize_latency_ms(raw, expected):
+    assert vpngate.normalize_latency_ms(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "latency,max_ms,expected",
+    [
+        (1, 200, True),
+        (199, 200, True),
+        ("199", 200, True),
+        (200, 200, False),
+        (201, 200, False),
+        (0, 200, False),
+        (-10, 200, False),
+        (None, 200, False),
+        ("abc", 200, False),
+        (True, 200, False),
+        (500, 0, True),
+        (None, 0, True),
+    ],
+)
+def test_is_latency_allowed_boundaries(latency, max_ms, expected):
+    assert vpngate.is_latency_allowed(latency, max_ms) is expected
+
+
+def test_filter_nodes_by_country_kr_us_jp():
+    nodes = [
+        Node("kr.opengw.net", 443, "1.1.1.1", "Korea", "KR", ping=30),
+        Node("us.opengw.net", 443, "1.1.1.2", "United States", "us", ping=120),
+        Node("jp.opengw.net", 443, "1.1.1.3", "Japan", "JP", ping=15),
+        Node("de.opengw.net", 443, "1.1.1.4", "Germany", "DE", ping=20),
+        Node("sg.opengw.net", 443, "1.1.1.5", "Singapore", "SG", ping=40),
+        Node("empty.opengw.net", 443, "1.1.1.6", "", "", ping=10),
+    ]
+    kept = vpngate.filter_nodes_by_country(nodes, ("KR", "US", "JP"))
+    assert [n.host for n in kept] == ["kr.opengw.net", "us.opengw.net", "jp.opengw.net"]
+    assert len(vpngate.filter_nodes_by_country(nodes, ())) == len(nodes)
+
+
+def test_build_outputs_filters_kr_us_jp_and_strict_under_200ms():
+    results = [
+        # 199ms KR -> passes
+        {"host": "kr-199.opengw.net", "port": 443, "success": True, "country": "Korea", "country_code": "KR",
+         "residential": "residential", "latency_ms": 199, "worker_error": False,
+         "exit": {"country": "Korea", "country_code": "KR"}},
+        # 200ms US -> rejected (boundary: must be < 200)
+        {"host": "us-200.opengw.net", "port": 443, "success": True, "country": "United States", "country_code": "US",
+         "residential": "residential", "latency_ms": 200, "worker_error": False,
+         "exit": {"country": "United States", "country_code": "US"}},
+        # 150ms string US -> coerced and passes
+        {"host": "us-150.opengw.net", "port": 443, "success": True, "country": "United States", "country_code": "US",
+         "residential": "datacenter", "latency_ms": "150", "worker_error": False,
+         "exit": {"country": "United States", "country_code": "US"}},
+        # None / 0 / invalid latency JP -> all rejected without TypeError
+        {"host": "jp-none.opengw.net", "port": 443, "success": True, "country": "Japan", "country_code": "JP",
+         "residential": "residential", "latency_ms": None, "worker_error": False},
+        {"host": "jp-zero.opengw.net", "port": 443, "success": True, "country": "Japan", "country_code": "JP",
+         "residential": "residential", "latency_ms": 0, "worker_error": False},
+        {"host": "jp-bad.opengw.net", "port": 443, "success": True, "country": "Japan", "country_code": "JP",
+         "residential": "residential", "latency_ms": "abc", "worker_error": False},
+        # CSV says JP, but actual exit IP is DE -> rejected by exit country check
+        {"host": "jp-exit-de.opengw.net", "port": 443, "success": True, "country": "Japan", "country_code": "JP",
+         "residential": "residential", "latency_ms": 50, "worker_error": False,
+         "exit": {"country": "Germany", "country_code": "DE"}},
+        # CSV says JP, actual exit IP is KR -> grouped under KR
+        {"host": "jp-exit-kr.opengw.net", "port": 443, "success": True, "country": "Japan", "country_code": "JP",
+         "residential": "residential", "latency_ms": 80, "worker_error": False,
+         "exit": {"country": "South Korea", "country_code": "KR"}},
+        # Non-KR/US/JP country DE -> rejected
+        {"host": "de-50.opengw.net", "port": 443, "success": True, "country": "Germany", "country_code": "DE",
+         "residential": "residential", "latency_ms": 50, "worker_error": False},
+    ]
+    data = vpngate.build_outputs(
+        results=results,
+        raw_count=9,
+        sstp_count=9,
+        source="test",
+        worker_host="w.example",
+        duration_s=1.0,
+        timed_out=0,
+        allowed_countries=("KR", "US", "JP"),
+        max_latency_ms=200,
+    )
+    assert data["filters"] == {"allowed_countries": ["KR", "US", "JP"], "max_latency_ms": 200}
+    assert data["stats"]["checked_success"] == 9
+    assert data["stats"]["success"] == 3
+    assert data["stats"]["filtered_country"] == 2
+    assert data["stats"]["filtered_latency"] == 4
+    assert set(data["countries"].keys()) == {"KR", "US"}
+    assert [n["host"] for n in data["countries"]["KR"]["nodes"]] == ["jp-exit-kr.opengw.net", "kr-199.opengw.net"]
+    assert [n["host"] for n in data["countries"]["US"]["nodes"]] == ["us-150.opengw.net"]
+    assert data["countries"]["US"]["nodes"][0]["latency_ms"] == 150
+
+
+def test_check_once_handles_malformed_json_and_string_latency():
+    class FakeResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeSession:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def get(self, url, timeout=None):
+            return FakeResp(self._payload)
+
+    node = Node("a.opengw.net", 443, "1.1.1.1", "Japan", "JP")
+
+    # Non-dict JSON payloads should fail cleanly without crashing and not be retried
+    for bad in (None, [1, 2], "oops", 123):
+        res = vpngate._check_once(node, FakeSession(bad), "https://w.example/check?sstp=vpn:vpn@", 5.0)
+        assert res["success"] is False
+        assert res["worker_error"] is True
+        assert vpngate._is_retryable_failure(res) is False
+
+    # String latency & non-dict exit/asn should be handled safely
+    res_ok = vpngate._check_once(
+        node,
+        FakeSession({"success": True, "responseTime": "123", "exit": {"country_code": "jp", "asn": "bad"}}),
+        "https://w.example/check?sstp=vpn:vpn@",
+        5.0,
+    )
+    assert res_ok["success"] is True
+    assert res_ok["latency_ms"] == 123
+    assert res_ok["exit"]["country_code"] == "JP"
+
+
+def test_env_bool_invalid_raises(monkeypatch):
+    monkeypatch.setenv("PROBE_EDGES", "maybe")
+    with pytest.raises(ConfigError):
+        vpngate._env_bool("PROBE_EDGES", True)
+
+
+@pytest.mark.parametrize("bad", [".", "---", "-a.com", "a-.com", "999.999.999.999:443", "[not-an-ip]:443"])
+def test_normalize_endpoint_rejects_malformed_hosts(bad):
+    assert vpngate.normalize_endpoint(bad) is None
+
+
+def test_parse_csv_case_insensitive_header_and_zero_ping():
+    tcp = b64("proto tcp\nremote 1.2.3.4 443\n")
+    text = "\n".join(
+        [
+            "#hostname,ip,score,ping,speed,countrylong,countryshort,openvpn_configdata_base64",
+            f"vpn1,1.2.3.4,100,0,1000,Korea,KR,{tcp}",
+        ]
+    )
+    rows = vpngate.parse_csv(text)
+    assert len(rows) == 1
+    assert rows[0]["ping"] is None
+
+
+def test_parse_mirror_json_drops_non_positive_ping():
+    rows = vpngate.parse_mirror_json(
+        [{"servers": [{"hostname": "vpn1", "ip": "1.2.3.4", "ping": "-5", "score": "10"}]}]
+    )
+    assert rows[0]["ping"] is None
+
+
+# ---------------------------------------------------------------------------
+# 严格超时不添加（优选入口探活超时 / 全部失败不回退 / 节点检测超时不写入产物）
+# ---------------------------------------------------------------------------
+def test_recv_http_sample_propagates_socket_timeout():
+    class PartialTimeoutSock:
+        def __init__(self):
+            self._calls = 0
+
+        def recv(self, _):
+            self._calls += 1
+            if self._calls == 1:
+                return b"HTTP/1.1 200 OK\r\nserver: cloudflare\r\n\r\n"
+            raise vpngate.socket.timeout("timed out")
+
+    with pytest.raises(vpngate.socket.timeout):
+        vpngate._recv_http_sample(PartialTimeoutSock())
+
+
+def test_probe_one_edge_rejects_socket_timeout_even_after_partial_headers(monkeypatch):
+    class PartialTimeoutSock:
+        def __init__(self):
+            self._calls = 0
+
+        def settimeout(self, _):
+            pass
+
+        def sendall(self, _):
+            pass
+
+        def recv(self, _):
+            self._calls += 1
+            if self._calls == 1:
+                return b"HTTP/1.1 200 OK\r\nserver: cloudflare\r\ncf-ray: abc\r\n\r\n"
+            raise vpngate.socket.timeout("read timed out")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        vpngate.socket,
+        "create_connection",
+        lambda addr, timeout=None: PartialTimeoutSock(),
+    )
+    ep, port, ok, ms = vpngate.probe_one_edge("timeout.example.com:80", 2.0)
+    assert (ep, port, ok, ms) == ("timeout.example.com:80", 80, False, None)
+
+
+def test_resolve_edge_hosts_returns_empty_when_all_probes_fail_or_timeout(monkeypatch):
+    cfg = make_config(
+        worker_base="https://worker.example.com/check?sstp=vpn:vpn@",
+        edge_hosts=("t1.example.com:443", "t2.example.com:8443"),
+        probe_edges=True,
+    )
+    monkeypatch.setattr(vpngate, "probe_edge_hosts", lambda endpoints, timeout: [])
+    edges, total = vpngate.resolve_edge_hosts(cfg, None)
+    assert edges == []
+    assert total == 2
+
+
+def test_timed_out_nodes_never_added_to_outputs(monkeypatch):
+    import requests
+
+    class TimeoutSession:
+        def get(self, url, timeout=None):
+            raise requests.Timeout("connect timed out")
+
+    node_http_to = Node("http-to.opengw.net", 443, "1.1.1.1", "Japan", "JP")
+    res_http_to = vpngate._check_once(
+        node_http_to, TimeoutSession(), "https://w.example/check?sstp=vpn:vpn@", 1.0
+    )
+    assert res_http_to["success"] is False
+    assert res_http_to["worker_error"] is True
+
+    # Worker returns explicit timeout error
+    class WorkerTimeoutSession:
+        def get(self, url, timeout=None):
+            class Resp:
+                status_code = 200
+
+                def json(self):
+                    return {"success": False, "error": "sstp handshake timeout"}
+
+            return Resp()
+
+    node_worker_to = Node("worker-to.opengw.net", 443, "1.1.1.2", "Korea", "KR")
+    res_worker_to = vpngate._check_once(
+        node_worker_to, WorkerTimeoutSession(), "https://w.example/check?sstp=vpn:vpn@", 1.0
+    )
+    assert res_worker_to["success"] is False
+
+    # check_all deadline timeout produces failed stubs
+    import threading
+
+    release = threading.Event()
+
+    def slow_check(node, *args, **kwargs):
+        release.wait(timeout=3.0)
+        return {"host": node.host, "port": node.port, "success": True, "latency_ms": 50, "attempts": 1}
+
+    monkeypatch.setattr(vpngate, "check_one", slow_check)
+    cfg = make_config(concurrency=1, deadline_s=0.1)
+    node_deadline = Node("deadline-to.opengw.net", 443, "1.1.1.3", "United States", "US")
+    deadline_results, timed_out = vpngate.check_all([node_deadline], None, cfg)
+    release.set()
+    assert timed_out == 1
+    assert deadline_results[0]["success"] is False
+
+    # One good node alongside all three timed-out nodes
+    good_res = {
+        "host": "ok.opengw.net",
+        "port": 443,
+        "success": True,
+        "country": "Japan",
+        "country_code": "JP",
+        "residential": "residential",
+        "latency_ms": 45,
+        "worker_error": False,
+        "exit": {"country": "Japan", "country_code": "JP"},
+    }
+    data = vpngate.build_outputs(
+        results=[res_http_to, res_worker_to, *deadline_results, good_res],
+        raw_count=4,
+        sstp_count=4,
+        source="test",
+        worker_host="w.example",
+        duration_s=1.0,
+        timed_out=timed_out,
+        allowed_countries=("KR", "US", "JP"),
+        max_latency_ms=200,
+    )
+    assert data["stats"]["success"] == 1
+    assert data["stats"]["failed"] == 3
+    all_hosts = [n["host"] for g in data["countries"].values() for n in g["nodes"]]
+    assert all_hosts == ["ok.opengw.net"]
+
+    nodes_txt = vpngate.build_nodes_text(data, ["e1.example.com:443"], make_config(edge_per_node=1))
+    assert "ok.opengw.net:443" in nodes_txt
+    assert "http-to.opengw.net" not in nodes_txt
+    assert "worker-to.opengw.net" not in nodes_txt
+    assert "deadline-to.opengw.net" not in nodes_txt
+
+
+# ---------------------------------------------------------------------------
+# v2rayNG & Clash 兼容与原生订阅生成
+# ---------------------------------------------------------------------------
+def test_sanitize_remark_strips_uri_and_yaml_special_chars():
+    raw = "日本:住宅#01$?@&\"'`[a]{b}, \t\r\n 线1"
+    cleaned = vpngate.sanitize_remark(raw)
+    for bad in ("#", "$", "\r", "\n", ":", "?", "&", "@", '"', "'", "`", "[", "]", "{", "}", ","):
+        assert bad not in cleaned
+    assert cleaned == "日本住宅01ab 线1"
+    assert vpngate.sanitize_remark("  #$:?&@[]{}  ") == "节点"
+
+
+def test_build_v2rayng_subscription_tls_non_tls_ipv6_and_path():
+    nodes_text = "\n".join(
+        [
+            "cf.example.com:443#韩国-住宅-01$sstp://vpn:vpn@kr1.opengw.net:443",
+            "[2001:db8::1]:8443#美国-机房-01$sstp://vpn:vpn@us1.opengw.net:443",
+            "plain.example.com:80#日本-住宅-01$sstp://vpn:vpn@jp1.opengw.net:443",
+        ]
+    )
+    cfg = make_config(
+        vless_uuid="11111111-2222-3333-4444-555555555555",
+        vless_host="",
+        vless_path="/?ed=2560",
+        vless_fp="chrome",
+    )
+    sub_b64 = vpngate.build_v2rayng_subscription(nodes_text, cfg, "worker.example.com")
+    decoded = base64.b64decode(sub_b64).decode("utf-8").strip().splitlines()
+    assert len(decoded) == 3
+
+    assert decoded[0].startswith("vless://11111111-2222-3333-4444-555555555555@cf.example.com:443?")
+    assert "security=tls" in decoded[0]
+    assert "sni=worker.example.com" in decoded[0]
+    assert "fp=chrome" in decoded[0]
+    assert "host=worker.example.com" in decoded[0]
+    assert "proxyip%3Dsstp" in decoded[0]
+    assert decoded[0].endswith("#%E9%9F%A9%E5%9B%BD-%E4%BD%8F%E5%AE%85-01")
+
+    assert decoded[1].startswith("vless://11111111-2222-3333-4444-555555555555@[2001:db8::1]:8443?")
+    assert "security=tls" in decoded[1]
+
+    assert decoded[2].startswith("vless://11111111-2222-3333-4444-555555555555@plain.example.com:80?")
+    assert "security=none" in decoded[2]
+    assert "sni=" not in decoded[2]
+
+    # Custom {link} placeholder in vless_path and explicit vless_host
+    cfg_custom = make_config(
+        vless_uuid="11111111-2222-3333-4444-555555555555",
+        vless_host="custom.example.com",
+        vless_path="/ws?ed=2048&proxyip={link}",
+    )
+    sub_custom = vpngate.build_v2rayng_subscription(
+        "cf.example.com:443#日本-住宅-01$sstp://vpn:vpn@jp1.opengw.net:443",
+        cfg_custom,
+        "worker.example.com",
+    )
+    line = base64.b64decode(sub_custom).decode("utf-8").strip()
+    assert "sni=custom.example.com" in line
+    assert "host=custom.example.com" in line
+    assert "path=%2Fws%3Fed%3D2048%26proxyip%3Dsstp" in line
+
+
+def test_build_clash_yaml_structure_unique_names_and_country_groups():
+    nodes_text = "\n".join(
+        [
+            "cf1.example.com:443#韩国-住宅-01$sstp://vpn:vpn@kr1.opengw.net:443",
+            "cf2.example.com:443#韩国-住宅-01$sstp://vpn:vpn@kr2.opengw.net:443",
+            "cf3.example.com:80#日本-机房-01$sstp://vpn:vpn@jp1.opengw.net:443",
+        ]
+    )
+    cfg = make_config(
+        vless_uuid="11111111-2222-3333-4444-555555555555",
+        vless_host="my.workers.dev",
+        vless_path="/?ed=2560",
+        vless_fp="chrome",
+    )
+    yaml_text = vpngate.build_clash_yaml(nodes_text, cfg, "worker.example.com")
+    assert yaml_text.startswith("proxies:\n")
+    assert '  - name: "韩国-住宅-01"' in yaml_text
+    assert '  - name: "韩国-住宅-01-2"' in yaml_text
+    assert '  - name: "日本-机房-01"' in yaml_text
+    assert "    type: vless" in yaml_text
+    assert '    servername: "my.workers.dev"' in yaml_text
+    assert '    client-fingerprint: "chrome"' in yaml_text
+    assert "    tls: true" in yaml_text
+    assert "    tls: false" in yaml_text
+    assert "    udp: true" in yaml_text
+    assert '  - name: "🚀 节点选择"' in yaml_text
+    assert '  - name: "♻️ 自动选择"' in yaml_text
+    assert '    url: "http://www.gstatic.com/generate_204"' in yaml_text
+    assert "    interval: 300" in yaml_text
+    assert "    tolerance: 50" in yaml_text
+    assert '  - name: "🇰🇷 韩国节点"' in yaml_text
+    assert '  - name: "🇯🇵 日本节点"' in yaml_text
+    assert "🇺🇸 美国节点" not in yaml_text
+    assert '  - "MATCH,🚀 节点选择"' in yaml_text
+
+
+def test_write_outputs_toggles_client_subscriptions_by_vless_uuid(tmp_path):
+    import json
+
+    pub_no_uuid = tmp_path / "no_uuid"
+    data_no = sample_data()
+    data_no["stats"] = {}
+    data_no["worker_host"] = "worker.example.com"
+    cfg_no = make_config(public_dir=str(pub_no_uuid), template_html=str(tmp_path / "missing.html"), vless_uuid="")
+    vpngate.write_outputs(data_no, cfg_no, ["edge.example.com:443"])
+    assert (pub_no_uuid / "nodes.txt").exists()
+    assert not (pub_no_uuid / "v2rayng.txt").exists()
+    assert not (pub_no_uuid / "clash.yaml").exists()
+    saved_no = json.loads((pub_no_uuid / "data.json").read_text(encoding="utf-8"))
+    assert saved_no["clients"] == {"v2rayng": None, "clash": None}
+
+    pub_with_uuid = tmp_path / "with_uuid"
+    data_yes = sample_data()
+    data_yes["stats"] = {}
+    data_yes["worker_host"] = "worker.example.com"
+    cfg_yes = make_config(
+        public_dir=str(pub_with_uuid),
+        template_html=str(tmp_path / "missing.html"),
+        vless_uuid="11111111-2222-3333-4444-555555555555",
+    )
+    vpngate.write_outputs(data_yes, cfg_yes, ["edge.example.com:443"])
+    assert (pub_with_uuid / "v2rayng.txt").exists()
+    assert (pub_with_uuid / "clash.yaml").exists()
+    saved_yes = json.loads((pub_with_uuid / "data.json").read_text(encoding="utf-8"))
+    assert saved_yes["clients"] == {"v2rayng": "v2rayng.txt", "clash": "clash.yaml"}
+

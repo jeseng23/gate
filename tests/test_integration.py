@@ -123,6 +123,12 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
         "FAST_LATENCY_MS",
         "EDGE_PROBE_TIMEOUT",
         "PRIORITY_COUNTRIES",
+        "ALLOWED_COUNTRIES",
+        "MAX_LATENCY_MS",
+        "VLESS_UUID",
+        "VLESS_HOST",
+        "VLESS_PATH",
+        "VLESS_FP",
         "GITHUB_STEP_SUMMARY",
     ):
         if key not in extra:
@@ -151,6 +157,35 @@ def test_main_generates_all_artifacts(server, monkeypatch, tmp_path):
 
     html = (tmp_path / "public" / "index.html").read_text(encoding="utf-8")
     assert "VPN Gate SSTP" in html
+    assert data["clients"] == {"v2rayng": None, "clash": None}
+    assert not (tmp_path / "public" / "v2rayng.txt").exists()
+    assert not (tmp_path / "public" / "clash.yaml").exists()
+
+
+def test_main_generates_v2rayng_and_clash_when_vless_uuid_set(server, monkeypatch, tmp_path):
+    base = server(make_csv(), CHECK_OK)
+    prepare_env(
+        monkeypatch,
+        base,
+        tmp_path / "public",
+        VLESS_UUID="11111111-2222-3333-4444-555555555555",
+        VLESS_HOST="vless.example.com",
+    )
+
+    vpngate.main()
+
+    data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
+    assert data["clients"] == {"v2rayng": "v2rayng.txt", "clash": "clash.yaml"}
+
+    v2_b64 = (tmp_path / "public" / "v2rayng.txt").read_text(encoding="utf-8").strip()
+    decoded = base64.b64decode(v2_b64).decode("utf-8").strip()
+    assert decoded.startswith("vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?")
+    assert "sni=vless.example.com" in decoded
+
+    clash = (tmp_path / "public" / "clash.yaml").read_text(encoding="utf-8")
+    assert '  - name: "日本-住宅-01"' in clash
+    assert '  - name: "🇯🇵 日本节点"' in clash
+    assert '  - "MATCH,🚀 节点选择"' in clash
 
 
 def test_main_refuses_to_publish_when_all_checks_fail(server, monkeypatch, tmp_path, capsys):
@@ -265,3 +300,126 @@ def test_main_merges_multiple_mirrors_and_exports_multi_edge(server, monkeypatch
         "public-vpn-3.opengw.net:443",
         "public-vpn-4.opengw.net:8443",
     }
+
+
+def test_main_enforces_kr_us_jp_and_under_200ms_end_to_end(monkeypatch, tmp_path):
+    tcp_kr_ok = b64("proto tcp\nremote 198.51.100.1 443\n")
+    tcp_us_199 = b64("proto tcp\nremote 198.51.100.2 443\n")
+    tcp_jp_200 = b64("proto tcp\nremote 198.51.100.3 443\n")
+    tcp_de_fast = b64("proto tcp\nremote 198.51.100.4 443\n")
+    csv_body = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"kr-ok,198.51.100.1,1000,20,1000000,Korea,KR,1,1,1,1,2weeks,op,,{tcp_kr_ok}",
+            f"us-199,198.51.100.2,900,150,1000000,United States,US,1,1,1,1,2weeks,op,,{tcp_us_199}",
+            f"jp-200,198.51.100.3,800,15,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_jp_200}",
+            f"de-fast,198.51.100.4,700,10,1000000,Germany,DE,1,1,1,1,2weeks,op,,{tcp_de_fast}",
+            "*",
+        ]
+    )
+
+    payloads = {
+        "kr-ok.opengw.net:443": {
+            "success": True,
+            "responseTime": 85,
+            "colo": "ICN",
+            "exit": {"ip": "198.51.100.1", "country": "Korea", "country_code": "KR", "asn": {"org": "KT CORP"}, "is_datacenter": False},
+        },
+        "us-199.opengw.net:443": {
+            "success": True,
+            "responseTime": 199,
+            "colo": "LAX",
+            "exit": {"ip": "198.51.100.2", "country": "United States", "country_code": "US", "asn": {"org": "COMCAST"}, "is_datacenter": False},
+        },
+        "jp-200.opengw.net:443": {
+            "success": True,
+            "responseTime": 200,
+            "colo": "NRT",
+            "exit": {"ip": "198.51.100.3", "country": "Japan", "country_code": "JP", "asn": {"org": "NTT EAST"}, "is_datacenter": False},
+        },
+    }
+
+    class DynamicHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            parts = urlsplit(self.path)
+            if parts.path == "/api":
+                body = csv_body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parts.path == "/check":
+                from urllib.parse import unquote
+
+                target = unquote(parts.query.split("@", 1)[-1])
+                payload = payloads.get(target, CHECK_FAIL)
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args):  # noqa: A003
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), DynamicHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        prepare_env(monkeypatch, base, tmp_path / "public", EDGE_PER_NODE="1")
+        vpngate.main()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
+    # DE was pre-filtered out before Worker check, so only 3 nodes were checked
+    assert data["stats"]["checked"] == 3
+    assert data["stats"]["checked_success"] == 3
+    assert data["stats"]["filtered_latency"] == 1
+    assert data["stats"]["success"] == 2
+    assert data["filters"] == {"allowed_countries": ["KR", "US", "JP"], "max_latency_ms": 200}
+    assert set(data["countries"].keys()) == {"KR", "US"}
+
+    nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
+    assert "kr-ok.opengw.net:443" in nodes_text
+    assert "us-199.opengw.net:443" in nodes_text
+    assert "jp-200.opengw.net:443" not in nodes_text
+    assert "de-fast.opengw.net:443" not in nodes_text
+
+
+def test_main_refuses_to_publish_when_all_nodes_filtered_by_latency(server, monkeypatch, tmp_path, capsys):
+    slow_ok = dict(CHECK_OK, responseTime=200)
+    base = server(make_csv(), slow_ok)
+    public_dir = tmp_path / "public"
+    prepare_env(monkeypatch, base, public_dir)
+
+    with pytest.raises(SystemExit) as excinfo:
+        vpngate.main()
+
+    assert excinfo.value.code == 2
+    assert "过滤后无符合条件" in capsys.readouterr().out
+    assert not (public_dir / "nodes.txt").exists()
+
+
+def test_main_refuses_to_publish_when_all_edges_fail_or_timeout(server, monkeypatch, tmp_path, capsys):
+    base = server(make_csv(), CHECK_OK)
+    public_dir = tmp_path / "public"
+    prepare_env(monkeypatch, base, public_dir, PROBE_EDGES="1")
+    monkeypatch.setattr(vpngate, "resolve_edge_hosts", lambda cfg, session: ([], 2))
+
+    with pytest.raises(SystemExit) as excinfo:
+        vpngate.main()
+
+    assert excinfo.value.code == 2
+    assert "所有优选入口探活均失败或超时" in capsys.readouterr().out
+    assert not (public_dir / "data.json").exists()
+    assert not (public_dir / "nodes.txt").exists()
+

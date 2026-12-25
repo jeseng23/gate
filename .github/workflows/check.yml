@@ -2,7 +2,7 @@ name: VPN Gate Node Check
 
 # 模板仓库默认不自动运行；Fork 后如需定时更新，取消下方 schedule 两行的 # 注释即可。
 # 额度建议：Cloudflare Workers 免费日额 10 万次，设每 4 小时一次（'0 */4 * * *'），
-# 单次检测约消耗 300~450 次请求（全天约占 ~2–3%）；仓库连续 60 天无提交会自动暂停定时任务。
+# 单次检测约消耗 200~300 次请求（全天约占 ~1.2–1.8%）；仓库连续 60 天无提交会自动暂停定时任务。
 
 on:
   schedule:
@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       max_nodes:
-        description: '最多检测多少个节点（默认 300 保护 CF 免费额度，0 = 全部）'
+        description: '最多检测多少个节点（默认 200 保护 CF 免费额度，0 = 全部）'
         required: false
-        default: '150'
+        default: '200'
       concurrency:
         description: '并发数（建议 16–24，过高易触发 Worker 限流）'
         required: false
@@ -21,10 +21,18 @@ on:
         description: '单节点检测超时（秒）'
         required: false
         default: '25'
+      allowed_countries:
+        description: '允许保留的国家/地区代码（逗号分隔，空 = 不限）'
+        required: false
+        default: 'KR,US,JP'
+      max_latency_ms:
+        description: '最大允许延迟（毫秒，严格小于该值，0 = 不限）'
+        required: false
+        default: '200'
       priority_countries:
         description: '优先检测与展示的国家代码（逗号分隔）'
         required: false
-        default: 'US,KR,JP,SG,HK'
+        default: 'KR,US,JP'
 
 permissions:
   contents: read
@@ -41,10 +49,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: pip
@@ -60,15 +68,20 @@ jobs:
             echo "::error::未配置检测地址。请在仓库 Settings → Secrets and variables → Actions 中新增 Secret：DOMAIN（只填 Worker 的 host，例如 abc.workers.dev）"
             exit 1
           fi
-          echo "检测域名已配置：${DOMAIN}"
+          echo "检测域名 Secret 已配置"
 
       - name: Run pipeline
         env:
           DOMAIN: ${{ secrets.DOMAIN }}
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
-          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '300' }}
-          PRIORITY_COUNTRIES: ${{ github.event.inputs.priority_countries || 'US,KR,JP,SG,HK' }}
+          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '200' }}
+          ALLOWED_COUNTRIES: ${{ github.event.inputs.allowed_countries || 'KR,US,JP' }}
+          MAX_LATENCY_MS: ${{ github.event.inputs.max_latency_ms || '200' }}
+          PRIORITY_COUNTRIES: ${{ github.event.inputs.priority_countries || 'KR,US,JP' }}
+          VLESS_UUID: ${{ secrets.VLESS_UUID }}
+          VLESS_HOST: ${{ secrets.VLESS_HOST }}
+          VLESS_PATH: ${{ vars.VLESS_PATH || '' }}
           CHECK_RETRIES: '1'
           EDGE_PER_NODE: '3'
           MIN_SUCCESS_RATIO: '0'
@@ -115,10 +128,10 @@ jobs:
           exit 1
 
       - name: Setup Pages
-        uses: actions/configure-pages@v6
+        uses: actions/configure-pages@v5
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@v3
         with:
           path: public
 
@@ -135,9 +148,11 @@ jobs:
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@v4
 
       - name: Show site URL
         run: |
-          echo "订阅地址：${{ steps.deployment.outputs.page_url }}nodes.txt"
-          echo "仪表盘：  ${{ steps.deployment.outputs.page_url }}"
+          echo "订阅地址 (edgetunnel)：${{ steps.deployment.outputs.page_url }}nodes.txt"
+          echo "v2rayNG 订阅：         ${{ steps.deployment.outputs.page_url }}v2rayng.txt"
+          echo "Clash 订阅：           ${{ steps.deployment.outputs.page_url }}clash.yaml"
+          echo "仪表盘：               ${{ steps.deployment.outputs.page_url }}"
