@@ -83,7 +83,7 @@ def test_config_load_default_max_check_nodes(monkeypatch):
     monkeypatch.setenv("CHECK_WORKER", "https://abc.workers.dev/check?sstp=vpn:vpn@")
     monkeypatch.delenv("MAX_CHECK_NODES", raising=False)
     cfg = vpngate.Config.load()
-    assert cfg.max_check_nodes == 150
+    assert cfg.max_check_nodes == 200
 
 
 # ---------------------------------------------------------------------------
@@ -362,7 +362,7 @@ def test_check_one_retries_and_recovers(monkeypatch):
     assert calls["count"] == 2
 
 
-def test_probe_edge_hosts_sorts_and_interleaves(monkeypatch):
+def test_probe_edge_hosts_prioritizes_443_before_other_ports(monkeypatch):
     mapping = {
         "slow.443:443": ("slow.443:443", 443, True, 300),
         "fast.443:443": ("fast.443:443", 443, True, 40),
@@ -372,7 +372,7 @@ def test_probe_edge_hosts_sorts_and_interleaves(monkeypatch):
     }
     monkeypatch.setattr(vpngate, "probe_one_edge", lambda ep, timeout: mapping[ep])
     result = vpngate.probe_edge_hosts(list(mapping.keys()), 2.0)
-    assert result == ["fast.443:443", "fast.8443:8443", "slow.443:443", "slow.8443:8443"]
+    assert result == ["fast.443:443", "slow.443:443", "fast.8443:8443", "slow.8443:8443"]
 
 
 def test_probe_one_edge_validates_cf_trace_and_rejects_403(monkeypatch):
@@ -853,4 +853,133 @@ def test_timed_out_nodes_never_added_to_outputs(monkeypatch):
     assert "http-to.opengw.net" not in nodes_txt
     assert "worker-to.opengw.net" not in nodes_txt
     assert "deadline-to.opengw.net" not in nodes_txt
+
+
+# ---------------------------------------------------------------------------
+# v2rayNG & Clash 兼容与原生订阅生成
+# ---------------------------------------------------------------------------
+def test_sanitize_remark_strips_uri_and_yaml_special_chars():
+    raw = "日本:住宅#01$?@&\"'`[a]{b}, \t\r\n 线1"
+    cleaned = vpngate.sanitize_remark(raw)
+    for bad in ("#", "$", "\r", "\n", ":", "?", "&", "@", '"', "'", "`", "[", "]", "{", "}", ","):
+        assert bad not in cleaned
+    assert cleaned == "日本住宅01ab 线1"
+    assert vpngate.sanitize_remark("  #$:?&@[]{}  ") == "节点"
+
+
+def test_build_v2rayng_subscription_tls_non_tls_ipv6_and_path():
+    nodes_text = "\n".join(
+        [
+            "cf.example.com:443#韩国-住宅-01$sstp://vpn:vpn@kr1.opengw.net:443",
+            "[2001:db8::1]:8443#美国-机房-01$sstp://vpn:vpn@us1.opengw.net:443",
+            "plain.example.com:80#日本-住宅-01$sstp://vpn:vpn@jp1.opengw.net:443",
+        ]
+    )
+    cfg = make_config(
+        vless_uuid="11111111-2222-3333-4444-555555555555",
+        vless_host="",
+        vless_path="/?ed=2560",
+        vless_fp="chrome",
+    )
+    sub_b64 = vpngate.build_v2rayng_subscription(nodes_text, cfg, "worker.example.com")
+    decoded = base64.b64decode(sub_b64).decode("utf-8").strip().splitlines()
+    assert len(decoded) == 3
+
+    assert decoded[0].startswith("vless://11111111-2222-3333-4444-555555555555@cf.example.com:443?")
+    assert "security=tls" in decoded[0]
+    assert "sni=worker.example.com" in decoded[0]
+    assert "fp=chrome" in decoded[0]
+    assert "host=worker.example.com" in decoded[0]
+    assert "proxyip%3Dsstp" in decoded[0]
+    assert decoded[0].endswith("#%E9%9F%A9%E5%9B%BD-%E4%BD%8F%E5%AE%85-01")
+
+    assert decoded[1].startswith("vless://11111111-2222-3333-4444-555555555555@[2001:db8::1]:8443?")
+    assert "security=tls" in decoded[1]
+
+    assert decoded[2].startswith("vless://11111111-2222-3333-4444-555555555555@plain.example.com:80?")
+    assert "security=none" in decoded[2]
+    assert "sni=" not in decoded[2]
+
+    # Custom {link} placeholder in vless_path and explicit vless_host
+    cfg_custom = make_config(
+        vless_uuid="11111111-2222-3333-4444-555555555555",
+        vless_host="custom.example.com",
+        vless_path="/ws?ed=2048&proxyip={link}",
+    )
+    sub_custom = vpngate.build_v2rayng_subscription(
+        "cf.example.com:443#日本-住宅-01$sstp://vpn:vpn@jp1.opengw.net:443",
+        cfg_custom,
+        "worker.example.com",
+    )
+    line = base64.b64decode(sub_custom).decode("utf-8").strip()
+    assert "sni=custom.example.com" in line
+    assert "host=custom.example.com" in line
+    assert "path=%2Fws%3Fed%3D2048%26proxyip%3Dsstp" in line
+
+
+def test_build_clash_yaml_structure_unique_names_and_country_groups():
+    nodes_text = "\n".join(
+        [
+            "cf1.example.com:443#韩国-住宅-01$sstp://vpn:vpn@kr1.opengw.net:443",
+            "cf2.example.com:443#韩国-住宅-01$sstp://vpn:vpn@kr2.opengw.net:443",
+            "cf3.example.com:80#日本-机房-01$sstp://vpn:vpn@jp1.opengw.net:443",
+        ]
+    )
+    cfg = make_config(
+        vless_uuid="11111111-2222-3333-4444-555555555555",
+        vless_host="my.workers.dev",
+        vless_path="/?ed=2560",
+        vless_fp="chrome",
+    )
+    yaml_text = vpngate.build_clash_yaml(nodes_text, cfg, "worker.example.com")
+    assert yaml_text.startswith("proxies:\n")
+    assert '  - name: "韩国-住宅-01"' in yaml_text
+    assert '  - name: "韩国-住宅-01-2"' in yaml_text
+    assert '  - name: "日本-机房-01"' in yaml_text
+    assert "    type: vless" in yaml_text
+    assert '    servername: "my.workers.dev"' in yaml_text
+    assert '    client-fingerprint: "chrome"' in yaml_text
+    assert "    tls: true" in yaml_text
+    assert "    tls: false" in yaml_text
+    assert "    udp: true" in yaml_text
+    assert '  - name: "🚀 节点选择"' in yaml_text
+    assert '  - name: "♻️ 自动选择"' in yaml_text
+    assert '    url: "http://www.gstatic.com/generate_204"' in yaml_text
+    assert "    interval: 300" in yaml_text
+    assert "    tolerance: 50" in yaml_text
+    assert '  - name: "🇰🇷 韩国节点"' in yaml_text
+    assert '  - name: "🇯🇵 日本节点"' in yaml_text
+    assert "🇺🇸 美国节点" not in yaml_text
+    assert '  - "MATCH,🚀 节点选择"' in yaml_text
+
+
+def test_write_outputs_toggles_client_subscriptions_by_vless_uuid(tmp_path):
+    import json
+
+    pub_no_uuid = tmp_path / "no_uuid"
+    data_no = sample_data()
+    data_no["stats"] = {}
+    data_no["worker_host"] = "worker.example.com"
+    cfg_no = make_config(public_dir=str(pub_no_uuid), template_html=str(tmp_path / "missing.html"), vless_uuid="")
+    vpngate.write_outputs(data_no, cfg_no, ["edge.example.com:443"])
+    assert (pub_no_uuid / "nodes.txt").exists()
+    assert not (pub_no_uuid / "v2rayng.txt").exists()
+    assert not (pub_no_uuid / "clash.yaml").exists()
+    saved_no = json.loads((pub_no_uuid / "data.json").read_text(encoding="utf-8"))
+    assert saved_no["clients"] == {"v2rayng": None, "clash": None}
+
+    pub_with_uuid = tmp_path / "with_uuid"
+    data_yes = sample_data()
+    data_yes["stats"] = {}
+    data_yes["worker_host"] = "worker.example.com"
+    cfg_yes = make_config(
+        public_dir=str(pub_with_uuid),
+        template_html=str(tmp_path / "missing.html"),
+        vless_uuid="11111111-2222-3333-4444-555555555555",
+    )
+    vpngate.write_outputs(data_yes, cfg_yes, ["edge.example.com:443"])
+    assert (pub_with_uuid / "v2rayng.txt").exists()
+    assert (pub_with_uuid / "clash.yaml").exists()
+    saved_yes = json.loads((pub_with_uuid / "data.json").read_text(encoding="utf-8"))
+    assert saved_yes["clients"] == {"v2rayng": "v2rayng.txt", "clash": "clash.yaml"}
 
