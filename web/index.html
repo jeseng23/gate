@@ -312,13 +312,20 @@
         }
       }
 
+      function effectiveLatency(node) {
+        var p = node.ping != null ? Number(node.ping) : NaN;
+        if (isFinite(p) && p > 0) return p;
+        var l = node.latency_ms != null ? Number(node.latency_ms) : NaN;
+        return (isFinite(l) && l > 0) ? l : null;
+      }
+
       function nodeMatches(node, country) {
         var countryCode = String(country.code || '').toUpperCase();
         if (state.country !== 'all' && countryCode !== state.country) return false;
         if (state.filter !== 'all' && node.residential !== state.filter) return false;
         if (state.lowLatencyOnly) {
-          var lat = typeof node.latency_ms === 'number' ? node.latency_ms : Number(node.latency_ms);
-          if (!isFinite(lat) || lat <= 0 || lat >= 200) return false;
+          var lat = effectiveLatency(node);
+          if (lat === null || lat >= 200) return false;
         }
         if (!state.keyword) return true;
         var text = [
@@ -361,11 +368,15 @@
             displayedLinks.push(link);
             var kind = n.residential === 'residential' ? '住宅'
               : (n.residential === 'datacenter' ? '机房' : '未知');
-            var hasLat = n.latency_ms != null && isFinite(Number(n.latency_ms)) && Number(n.latency_ms) > 0;
-            var latNum = hasLat ? Number(n.latency_ms) : null;
-            var latHtml = hasLat
-              ? '<span class="' + (latNum < 200 ? 'pill fast' : 'muted') + '">' + esc(latNum) + ' ms</span>'
-              : '<span class="muted">—</span>';
+            var effLat = effectiveLatency(n);
+            var hasPing = n.ping != null && isFinite(Number(n.ping)) && Number(n.ping) > 0;
+            var hasSstp = n.latency_ms != null && isFinite(Number(n.latency_ms)) && Number(n.latency_ms) > 0;
+            var latHtml = hasPing
+              ? '<span class="' + (Number(n.ping) < 200 ? 'pill fast' : 'muted') + '">Ping ' + esc(Number(n.ping)) + ' ms</span>' +
+                (hasSstp ? '<span class="muted">SSTP ' + esc(Number(n.latency_ms)) + ' ms</span>' : '')
+              : (effLat !== null
+                ? '<span class="' + (effLat < 200 ? 'pill fast' : 'muted') + '">' + esc(effLat) + ' ms</span>'
+                : '<span class="muted">—</span>');
             var org = n.exit && n.exit.org ? esc(n.exit.org) : '';
             var exitCountry = n.exit && n.exit.country ? esc(n.exit.country) : '';
             html += '<div class="node">' +

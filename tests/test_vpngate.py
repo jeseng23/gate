@@ -642,6 +642,36 @@ def test_build_outputs_filters_kr_us_jp_and_strict_under_200ms():
     assert data["countries"]["US"]["nodes"][0]["latency_ms"] == 150
 
 
+def test_build_outputs_prefers_ping_over_worker_handshake_time():
+    results = [
+        # Real Ping 45ms (<200ms) with normal CF Worker SSTP handshake 1850ms -> MUST PASS
+        {"host": "kr-fast-ping.opengw.net", "port": 443, "success": True, "country": "Korea", "country_code": "KR",
+         "residential": "residential", "ping": 45, "latency_ms": 1850, "worker_error": False,
+         "exit": {"country": "Korea", "country_code": "KR"}},
+        # Real Ping 200ms (>=200ms) even if Worker responseTime is 120ms -> MUST BE FILTERED
+        {"host": "us-slow-ping.opengw.net", "port": 443, "success": True, "country": "United States", "country_code": "US",
+         "residential": "residential", "ping": 200, "latency_ms": 120, "worker_error": False,
+         "exit": {"country": "United States", "country_code": "US"}},
+    ]
+    data = vpngate.build_outputs(
+        results=results,
+        raw_count=2,
+        sstp_count=2,
+        source="test",
+        worker_host="w.example",
+        duration_s=1.0,
+        timed_out=0,
+        allowed_countries=("KR", "US", "JP"),
+        max_latency_ms=200,
+    )
+    assert data["stats"]["success"] == 1
+    assert data["stats"]["filtered_latency"] == 1
+    assert set(data["countries"].keys()) == {"KR"}
+    assert data["countries"]["KR"]["nodes"][0]["host"] == "kr-fast-ping.opengw.net"
+    assert data["countries"]["KR"]["nodes"][0]["ping"] == 45
+    assert data["countries"]["KR"]["nodes"][0]["latency_ms"] == 1850
+
+
 def test_check_once_handles_malformed_json_and_string_latency():
     class FakeResp:
         def __init__(self, payload):

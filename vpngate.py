@@ -1338,6 +1338,14 @@ def effective_country_code(node: dict[str, Any]) -> str:
     return code or "??"
 
 
+def effective_latency_ms(node: dict[str, Any]) -> int | float | None:
+    """优先使用节点真实网络 Ping（ms）；缺失时回退到 Worker 响应耗时。"""
+    ping = normalize_latency_ms(node.get("ping"))
+    if ping is not None and ping > 0:
+        return ping
+    return normalize_latency_ms(node.get("latency_ms"))
+
+
 def effective_country_name(node: dict[str, Any], code: str) -> str:
     exit_info = node.get("exit")
     if isinstance(exit_info, dict):
@@ -1376,7 +1384,8 @@ def build_outputs(
             filtered_country += 1
             continue
         norm_latency = normalize_latency_ms(node.get("latency_ms"))
-        if max_latency_ms > 0 and not is_latency_allowed(norm_latency, max_latency_ms):
+        eff_latency = effective_latency_ms(node)
+        if max_latency_ms > 0 and not is_latency_allowed(eff_latency, max_latency_ms):
             filtered_latency += 1
             continue
         cleaned = dict(node)
@@ -1402,6 +1411,8 @@ def build_outputs(
         group["nodes"].sort(
             key=lambda n: (
                 n.get("residential") != "residential",
+                effective_latency_ms(n) is None,
+                effective_latency_ms(n) or 0,
                 normalize_latency_ms(n.get("latency_ms")) is None,
                 normalize_latency_ms(n.get("latency_ms")) or 0,
             )
@@ -1854,6 +1865,19 @@ def main() -> None:
             )
             if not filtered_sstp:
                 die("VPN GATE", f"允许国家 ({allowed_label}) 下没有可用的 SSTP(TCP) 候选节点")
+
+        if cfg.max_latency_ms > 0:
+            before_ping = len(filtered_sstp)
+            filtered_sstp = [
+                n for n in filtered_sstp if n.ping is None or is_latency_allowed(n.ping, cfg.max_latency_ms)
+            ]
+            if len(filtered_sstp) != before_ping:
+                log(
+                    "VPN GATE",
+                    f"按 Ping 延迟 ({latency_label}) 预过滤 SSTP 候选: {before_ping} -> {len(filtered_sstp)}",
+                )
+            if not filtered_sstp:
+                die("VPN GATE", f"允许国家 ({allowed_label}) 且延迟 ({latency_label}) 下没有可用的 SSTP(TCP) 候选节点")
 
         unique_nodes = prioritize(dedupe_nodes(filtered_sstp), cfg.priority_countries)
         total_unique = len(unique_nodes)

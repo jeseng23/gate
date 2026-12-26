@@ -312,8 +312,8 @@ def test_main_enforces_kr_us_jp_and_under_200ms_end_to_end(monkeypatch, tmp_path
             "*",
             HEADER,
             f"kr-ok,198.51.100.1,1000,20,1000000,Korea,KR,1,1,1,1,2weeks,op,,{tcp_kr_ok}",
-            f"us-199,198.51.100.2,900,150,1000000,United States,US,1,1,1,1,2weeks,op,,{tcp_us_199}",
-            f"jp-200,198.51.100.3,800,15,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_jp_200}",
+            f"us-199,198.51.100.2,900,199,1000000,United States,US,1,1,1,1,2weeks,op,,{tcp_us_199}",
+            f"jp-200,198.51.100.3,800,200,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_jp_200}",
             f"de-fast,198.51.100.4,700,10,1000000,Germany,DE,1,1,1,1,2weeks,op,,{tcp_de_fast}",
             "*",
         ]
@@ -322,19 +322,19 @@ def test_main_enforces_kr_us_jp_and_under_200ms_end_to_end(monkeypatch, tmp_path
     payloads = {
         "kr-ok.opengw.net:443": {
             "success": True,
-            "responseTime": 85,
+            "responseTime": 1450,
             "colo": "ICN",
             "exit": {"ip": "198.51.100.1", "country": "Korea", "country_code": "KR", "asn": {"org": "KT CORP"}, "is_datacenter": False},
         },
         "us-199.opengw.net:443": {
             "success": True,
-            "responseTime": 199,
+            "responseTime": 2100,
             "colo": "LAX",
             "exit": {"ip": "198.51.100.2", "country": "United States", "country_code": "US", "asn": {"org": "COMCAST"}, "is_datacenter": False},
         },
         "jp-200.opengw.net:443": {
             "success": True,
-            "responseTime": 200,
+            "responseTime": 900,
             "colo": "NRT",
             "exit": {"ip": "198.51.100.3", "country": "Japan", "country_code": "JP", "asn": {"org": "NTT EAST"}, "is_datacenter": False},
         },
@@ -380,10 +380,10 @@ def test_main_enforces_kr_us_jp_and_under_200ms_end_to_end(monkeypatch, tmp_path
         httpd.server_close()
 
     data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
-    # DE was pre-filtered out before Worker check, so only 3 nodes were checked
-    assert data["stats"]["checked"] == 3
-    assert data["stats"]["checked_success"] == 3
-    assert data["stats"]["filtered_latency"] == 1
+    # DE (country) and jp-200 (ping=200 >= 200) were pre-filtered before Worker check
+    assert data["stats"]["checked"] == 2
+    assert data["stats"]["checked_success"] == 2
+    assert data["stats"]["filtered_latency"] == 0
     assert data["stats"]["success"] == 2
     assert data["filters"] == {"allowed_countries": ["KR", "US", "JP"], "max_latency_ms": 200}
     assert set(data["countries"].keys()) == {"KR", "US"}
@@ -396,8 +396,18 @@ def test_main_enforces_kr_us_jp_and_under_200ms_end_to_end(monkeypatch, tmp_path
 
 
 def test_main_refuses_to_publish_when_all_nodes_filtered_by_latency(server, monkeypatch, tmp_path, capsys):
+    # Nodes with ping=None (missing) and Worker responseTime=200 -> all rejected at build_outputs
+    tcp_jp = b64("proto tcp\nremote 198.51.100.10 443\n")
+    csv_no_ping = "\n".join(
+        [
+            "*",
+            HEADER,
+            f"jp-noping,198.51.100.10,1000,-,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_jp}",
+            "*",
+        ]
+    )
     slow_ok = dict(CHECK_OK, responseTime=200)
-    base = server(make_csv(), slow_ok)
+    base = server(csv_no_ping, slow_ok)
     public_dir = tmp_path / "public"
     prepare_env(monkeypatch, base, public_dir)
 
