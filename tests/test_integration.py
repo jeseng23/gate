@@ -302,18 +302,18 @@ def test_main_merges_multiple_mirrors_and_exports_multi_edge(server, monkeypatch
     }
 
 
-def test_main_enforces_kr_us_jp_and_under_200ms_end_to_end(monkeypatch, tmp_path):
+def test_main_enforces_kr_us_jp_and_under_300ms_end_to_end(monkeypatch, tmp_path):
     tcp_kr_ok = b64("proto tcp\nremote 198.51.100.1 443\n")
-    tcp_us_199 = b64("proto tcp\nremote 198.51.100.2 443\n")
-    tcp_jp_200 = b64("proto tcp\nremote 198.51.100.3 443\n")
+    tcp_us_299 = b64("proto tcp\nremote 198.51.100.2 443\n")
+    tcp_jp_300 = b64("proto tcp\nremote 198.51.100.3 443\n")
     tcp_de_fast = b64("proto tcp\nremote 198.51.100.4 443\n")
     csv_body = "\n".join(
         [
             "*",
             HEADER,
             f"kr-ok,198.51.100.1,1000,20,1000000,Korea,KR,1,1,1,1,2weeks,op,,{tcp_kr_ok}",
-            f"us-199,198.51.100.2,900,199,1000000,United States,US,1,1,1,1,2weeks,op,,{tcp_us_199}",
-            f"jp-200,198.51.100.3,800,200,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_jp_200}",
+            f"us-299,198.51.100.2,900,299,1000000,United States,US,1,1,1,1,2weeks,op,,{tcp_us_299}",
+            f"jp-300,198.51.100.3,800,300,1000000,Japan,JP,1,1,1,1,2weeks,op,,{tcp_jp_300}",
             f"de-fast,198.51.100.4,700,10,1000000,Germany,DE,1,1,1,1,2weeks,op,,{tcp_de_fast}",
             "*",
         ]
@@ -326,13 +326,13 @@ def test_main_enforces_kr_us_jp_and_under_200ms_end_to_end(monkeypatch, tmp_path
             "colo": "ICN",
             "exit": {"ip": "198.51.100.1", "country": "Korea", "country_code": "KR", "asn": {"org": "KT CORP"}, "is_datacenter": False},
         },
-        "us-199.opengw.net:443": {
+        "us-299.opengw.net:443": {
             "success": True,
             "responseTime": 2100,
             "colo": "LAX",
             "exit": {"ip": "198.51.100.2", "country": "United States", "country_code": "US", "asn": {"org": "COMCAST"}, "is_datacenter": False},
         },
-        "jp-200.opengw.net:443": {
+        "jp-300.opengw.net:443": {
             "success": True,
             "responseTime": 900,
             "colo": "NRT",
@@ -380,23 +380,23 @@ def test_main_enforces_kr_us_jp_and_under_200ms_end_to_end(monkeypatch, tmp_path
         httpd.server_close()
 
     data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
-    # DE (country) and jp-200 (ping=200 >= 200) were pre-filtered before Worker check
+    # DE (country) and jp-300 (ping=300 >= 300) were pre-filtered before Worker check
     assert data["stats"]["checked"] == 2
     assert data["stats"]["checked_success"] == 2
     assert data["stats"]["filtered_latency"] == 0
     assert data["stats"]["success"] == 2
-    assert data["filters"] == {"allowed_countries": ["KR", "US", "JP"], "max_latency_ms": 200}
+    assert data["filters"] == {"allowed_countries": ["KR", "US", "JP"], "max_latency_ms": 300}
     assert set(data["countries"].keys()) == {"KR", "US"}
 
     nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
     assert "kr-ok.opengw.net:443" in nodes_text
-    assert "us-199.opengw.net:443" in nodes_text
-    assert "jp-200.opengw.net:443" not in nodes_text
+    assert "us-299.opengw.net:443" in nodes_text
+    assert "jp-300.opengw.net:443" not in nodes_text
     assert "de-fast.opengw.net:443" not in nodes_text
 
 
 def test_main_refuses_to_publish_when_all_nodes_filtered_by_latency(server, monkeypatch, tmp_path, capsys):
-    # Nodes with ping=None (missing) and Worker responseTime=200 -> all rejected at build_outputs
+    # Nodes with ping=None (missing) and Worker responseTime=300 -> all rejected at build_outputs
     tcp_jp = b64("proto tcp\nremote 198.51.100.10 443\n")
     csv_no_ping = "\n".join(
         [
@@ -406,7 +406,7 @@ def test_main_refuses_to_publish_when_all_nodes_filtered_by_latency(server, monk
             "*",
         ]
     )
-    slow_ok = dict(CHECK_OK, responseTime=200)
+    slow_ok = dict(CHECK_OK, responseTime=300)
     base = server(csv_no_ping, slow_ok)
     public_dir = tmp_path / "public"
     prepare_env(monkeypatch, base, public_dir)

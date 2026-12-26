@@ -9,7 +9,7 @@
 ## 特性
 
 - 只用 VPN Gate 的 TCP 节点（VPN Gate 的 TCP 端口即 SSTP 端口），并发检测
-- **默认聚焦韩国 (KR)、美国 (US)、日本 (JP) 且实测延迟 `< 200ms`**：在请求 Worker 前先按国家白名单预过滤节省免费额度，实测后再以真实出口 IP 国家和严格 `< 200ms` 延迟二次把关（均可通过环境变量自定义或关闭）
+- **默认聚焦韩国 (KR)、美国 (US)、日本 (JP) 且节点延迟 `< 300ms`**：在请求 Worker 前先按国家白名单与 Ping 延迟预过滤节省免费额度，实测后再以真实出口 IP 国家和严格 `< 300ms` 延迟二次把关（均可通过环境变量自定义或关闭）
 - **多源合并抓取**：同时拉取 VPN Gate 官方 API 与多个活跃 GitHub 镜像并合并去重，扩大候选节点池；单源失效自动跳过/回退
 - Cloudflare Worker 检测真实出口 IP、ASN、机房/住宅属性、延迟，并支持失败自动重试，降低偶发超时误杀
 - **优选入口自动探活与 443 优先排序**：内置 443 + 8443 混合 Cloudflare 优选域名池，运行前自动校验 `/cdn-cgi/trace` 剔除失效或超时域名（绝不添加超时入口），优先分配 443 TLS 入口以最大化兼容 v2rayNG / Clash，住宅与低延迟节点自动分配多条入口互为备份
@@ -72,7 +72,7 @@ on:
 | `CHECK_WORKER` | 无（必需） | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流由 Secret `DOMAIN` 拼出 |
 | `DOMAIN` | 无 | 仅工作流使用；Secret 形式，值为 Worker 的 host |
 | `ALLOWED_COUNTRIES` | `KR,US,JP` | 允许保留的国家/地区白名单（逗号分隔）；同时用于检测前预过滤与出口 IP 二次校验，置空表示不限国家 |
-| `MAX_LATENCY_MS` | `200` | 最大允许实测延迟（毫秒），**严格小于**该值（如 `199ms` 通过、`200ms` 过滤），`0` 表示不限制 |
+| `MAX_LATENCY_MS` | `300` | 最大允许节点延迟（毫秒，优先按真实 Ping 判定），**严格小于**该值（如 `299ms` 通过、`300ms` 过滤），`0` 表示不限制 |
 | `PRIORITY_COUNTRIES` | `KR,US,JP` | 优先检测与优先展示的国家代码（逗号分隔），检测前按国家轮询排序 |
 | `CHECK_CONCURRENCY` | `20` | 并发检测数，建议 16–24 |
 | `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
@@ -138,7 +138,7 @@ on:
   "duration_s": 68.2,
   "filters": {
     "allowed_countries": ["KR", "US", "JP"],
-    "max_latency_ms": 200
+    "max_latency_ms": 300
   },
   "stats": {
     "raw_nodes": 95, "sstp_nodes": 87, "checked": 87,
@@ -204,7 +204,7 @@ on:
 
 1. Fork 本仓库，在 `Settings → Secrets and variables → Actions` 新增 Secret `DOMAIN`（仅填 Worker 主机名，例如 `abc.workers.dev`）。
 2. 在 `Settings → Pages` 中将 **Source** 设置为 **GitHub Actions**。
-3. 打开 `Actions → VPN Gate Node Check → Run workflow`，默认即可按 `ALLOWED_COUNTRIES=KR,US,JP` 与 `MAX_LATENCY_MS=200`（严格 `< 200ms`）筛选并发布到 GitHub Pages。
+3. 打开 `Actions → VPN Gate Node Check → Run workflow`，默认即可按 `ALLOWED_COUNTRIES=KR,US,JP` 与 `MAX_LATENCY_MS=300`（严格 `< 300ms`）筛选并发布到 GitHub Pages。
 
 ### 2. 本地运行（Linux / macOS Bash）
 
@@ -213,10 +213,10 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 默认筛选 KR/US/JP 且延迟 < 200ms，结果写入 ./public
+# 默认筛选 KR/US/JP 且延迟 < 300ms，结果写入 ./public
 CHECK_WORKER="https://abc.workers.dev/check?sstp=vpn:vpn@" \
   ALLOWED_COUNTRIES="KR,US,JP" \
-  MAX_LATENCY_MS="200" \
+  MAX_LATENCY_MS="300" \
   MAX_CHECK_NODES="20" \
   python vpngate.py
 ```
@@ -230,7 +230,7 @@ pip install -r requirements.txt
 
 $env:CHECK_WORKER = "https://abc.workers.dev/check?sstp=vpn:vpn@"
 $env:ALLOWED_COUNTRIES = "KR,US,JP"
-$env:MAX_LATENCY_MS = "200"
+$env:MAX_LATENCY_MS = "300"
 $env:MAX_CHECK_NODES = "20"
 python vpngate.py
 ```

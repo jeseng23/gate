@@ -28,7 +28,7 @@ on:
       max_latency_ms:
         description: '最大允许延迟（毫秒，严格小于该值，0 = 不限）'
         required: false
-        default: '200'
+        default: '300'
       priority_countries:
         description: '优先检测与展示的国家代码（逗号分隔）'
         required: false
@@ -77,7 +77,7 @@ jobs:
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '200' }}
           ALLOWED_COUNTRIES: ${{ github.event.inputs.allowed_countries || 'KR,US,JP' }}
-          MAX_LATENCY_MS: ${{ github.event.inputs.max_latency_ms || '200' }}
+          MAX_LATENCY_MS: ${{ github.event.inputs.max_latency_ms || '300' }}
           PRIORITY_COUNTRIES: ${{ github.event.inputs.priority_countries || 'KR,US,JP' }}
           VLESS_UUID: ${{ secrets.VLESS_UUID }}
           VLESS_HOST: ${{ secrets.VLESS_HOST }}

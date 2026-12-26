@@ -167,7 +167,7 @@
       <button data-filter="residential">住宅</button>
       <button data-filter="datacenter">机房</button>
       <button data-filter="unknown">未识别</button>
-      <button id="toggle-low-latency" title="仅显示实测延迟严格小于 200ms 的节点">&lt; 200ms</button>
+      <button id="toggle-low-latency" title="仅显示延迟严格小于 300ms 的节点">&lt; 300ms</button>
       <span class="toolbar-sep" aria-hidden="true"></span>
       <button id="copy-all">复制当前链接</button>
       <a class="btn" href="nodes.txt" download="nodes.txt">下载 nodes.txt</a>
@@ -325,7 +325,7 @@
         if (state.filter !== 'all' && node.residential !== state.filter) return false;
         if (state.lowLatencyOnly) {
           var lat = effectiveLatency(node);
-          if (lat === null || lat >= 200) return false;
+          if (lat === null || lat >= 300) return false;
         }
         if (!state.keyword) return true;
         var text = [
@@ -372,10 +372,10 @@
             var hasPing = n.ping != null && isFinite(Number(n.ping)) && Number(n.ping) > 0;
             var hasSstp = n.latency_ms != null && isFinite(Number(n.latency_ms)) && Number(n.latency_ms) > 0;
             var latHtml = hasPing
-              ? '<span class="' + (Number(n.ping) < 200 ? 'pill fast' : 'muted') + '">Ping ' + esc(Number(n.ping)) + ' ms</span>' +
+              ? '<span class="' + (Number(n.ping) < 300 ? 'pill fast' : 'muted') + '">Ping ' + esc(Number(n.ping)) + ' ms</span>' +
                 (hasSstp ? '<span class="muted">SSTP ' + esc(Number(n.latency_ms)) + ' ms</span>' : '')
               : (effLat !== null
-                ? '<span class="' + (effLat < 200 ? 'pill fast' : 'muted') + '">' + esc(effLat) + ' ms</span>'
+                ? '<span class="' + (effLat < 300 ? 'pill fast' : 'muted') + '">' + esc(effLat) + ' ms</span>'
                 : '<span class="muted">—</span>');
             var org = n.exit && n.exit.org ? esc(n.exit.org) : '';
             var exitCountry = n.exit && n.exit.country ? esc(n.exit.country) : '';
