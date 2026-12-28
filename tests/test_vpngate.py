@@ -82,8 +82,83 @@ def test_normalize_worker_empty_raises():
 def test_config_load_default_max_check_nodes(monkeypatch):
     monkeypatch.setenv("CHECK_WORKER", "https://abc.workers.dev/check?sstp=vpn:vpn@")
     monkeypatch.delenv("MAX_CHECK_NODES", raising=False)
+    monkeypatch.delenv("MAX_EXPORT_NODES", raising=False)
+    monkeypatch.delenv("US_MAX_LATENCY_MS", raising=False)
     cfg = vpngate.Config.load()
     assert cfg.max_check_nodes == 200
+    assert cfg.max_export_nodes == 150
+    assert cfg.us_max_latency_ms == 800
+
+
+def test_build_outputs_relaxes_us_latency_limit():
+    results = [
+        {"host": "us-550.opengw.net", "port": 443, "success": True, "country": "United States", "country_code": "US",
+         "residential": "residential", "ping": 550, "latency_ms": 1800, "worker_error": False,
+         "exit": {"country": "United States", "country_code": "US"}},
+        {"host": "us-800.opengw.net", "port": 443, "success": True, "country": "United States", "country_code": "US",
+         "residential": "residential", "ping": 800, "latency_ms": 1800, "worker_error": False,
+         "exit": {"country": "United States", "country_code": "US"}},
+        {"host": "jp-550.opengw.net", "port": 443, "success": True, "country": "Japan", "country_code": "JP",
+         "residential": "residential", "ping": 550, "latency_ms": 1200, "worker_error": False,
+         "exit": {"country": "Japan", "country_code": "JP"}},
+    ]
+    data = vpngate.build_outputs(
+        results=results,
+        raw_count=3,
+        sstp_count=3,
+        source="test",
+        worker_host="w.example",
+        duration_s=1.0,
+        timed_out=0,
+        allowed_countries=("KR", "US", "JP"),
+        max_latency_ms=300,
+        us_max_latency_ms=800,
+    )
+    assert data["stats"]["success"] == 1
+    assert data["stats"]["filtered_latency"] == 2
+    assert set(data["countries"].keys()) == {"US"}
+    assert data["countries"]["US"]["nodes"][0]["host"] == "us-550.opengw.net"
+
+
+def test_build_nodes_text_caps_max_export_nodes_fairly():
+    cfg = make_config(edge_per_node=3, max_export_nodes=10, priority_countries=("US", "KR", "JP"))
+    data = {
+        "countries": {
+            "US": {
+                "code": "US",
+                "name": "United States",
+                "count": 1,
+                "nodes": [{"host": "us-1.opengw.net", "port": 443, "residential": "residential", "ping": 120, "latency_ms": 500}],
+            },
+            "KR": {
+                "code": "KR",
+                "name": "South Korea",
+                "count": 4,
+                "nodes": [
+                    {"host": f"kr-{i}.opengw.net", "port": 443, "residential": "residential", "ping": 20 + i, "latency_ms": 400}
+                    for i in range(1, 5)
+                ],
+            },
+            "JP": {
+                "code": "JP",
+                "name": "Japan",
+                "count": 4,
+                "nodes": [
+                    {"host": f"jp-{i}.opengw.net", "port": 443, "residential": "residential", "ping": 10 + i, "latency_ms": 400}
+                    for i in range(1, 5)
+                ],
+            },
+        }
+    }
+    edges = ["a.example.org:443", "b.example.org:443", "c.example.org:443"]
+    lines = [line for line in vpngate.build_nodes_text(data, edges, cfg).splitlines() if line.strip()]
+    assert len(lines) == 10
+    us_lines = [line for line in lines if "美国" in line]
+    kr_lines = [line for line in lines if "韩国" in line]
+    jp_lines = [line for line in lines if "日本" in line]
+    assert len(us_lines) == 3  # All 3 US lines preserved
+    assert len(kr_lines) >= 3
+    assert len(jp_lines) >= 3
 
 
 # ---------------------------------------------------------------------------

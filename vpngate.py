@@ -65,9 +65,11 @@ DEFAULT_VPNGATE_EXTRA_MIRRORS = (
     "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
 )
 DEFAULT_OPTIMAL_API = ""
-DEFAULT_PRIORITY_COUNTRIES = ("KR", "US", "JP")
+DEFAULT_PRIORITY_COUNTRIES = ("US", "KR", "JP")
 DEFAULT_ALLOWED_COUNTRIES = ("KR", "US", "JP")
 DEFAULT_MAX_LATENCY_MS = 300
+DEFAULT_US_MAX_LATENCY_MS = 800
+DEFAULT_MAX_EXPORT_NODES = 150
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -476,6 +478,8 @@ class Config:
     priority_countries: tuple[str, ...] = DEFAULT_PRIORITY_COUNTRIES
     allowed_countries: tuple[str, ...] = DEFAULT_ALLOWED_COUNTRIES
     max_latency_ms: int = DEFAULT_MAX_LATENCY_MS
+    us_max_latency_ms: int = DEFAULT_US_MAX_LATENCY_MS
+    max_export_nodes: int = DEFAULT_MAX_EXPORT_NODES
     vless_uuid: str = ""
     vless_host: str = ""
     vless_path: str = "/?ed=2560"
@@ -539,6 +543,8 @@ class Config:
             priority_countries=priority_countries,
             allowed_countries=allowed_countries,
             max_latency_ms=_env_int("MAX_LATENCY_MS", DEFAULT_MAX_LATENCY_MS, minimum=0),
+            us_max_latency_ms=_env_int("US_MAX_LATENCY_MS", DEFAULT_US_MAX_LATENCY_MS, minimum=0),
+            max_export_nodes=_env_int("MAX_EXPORT_NODES", DEFAULT_MAX_EXPORT_NODES, minimum=0),
             vless_uuid=os.environ.get("VLESS_UUID", "").strip(),
             vless_host=os.environ.get("VLESS_HOST", "").strip(),
             vless_path=os.environ.get("VLESS_PATH", "").strip() or "/?ed=2560",
@@ -1346,6 +1352,13 @@ def effective_latency_ms(node: dict[str, Any]) -> int | float | None:
     return normalize_latency_ms(node.get("latency_ms"))
 
 
+def max_latency_for_country(code: str, max_latency_ms: int, us_max_latency_ms: int | None = None) -> int:
+    """按国家返回生效的延迟上限（US 可单独放宽，0 表示不限制）。"""
+    if (code or "").strip().upper() == "US" and us_max_latency_ms is not None:
+        return us_max_latency_ms
+    return max_latency_ms
+
+
 def effective_country_name(node: dict[str, Any], code: str) -> str:
     exit_info = node.get("exit")
     if isinstance(exit_info, dict):
@@ -1369,6 +1382,7 @@ def build_outputs(
     worker_requests: int = 0,
     allowed_countries: Iterable[str] = (),
     max_latency_ms: int = 0,
+    us_max_latency_ms: int | None = None,
 ) -> dict[str, Any]:
     allowed_list = tuple(parse_country_codes(",".join(allowed_countries)))
     allowed_set = set(allowed_list)
@@ -1385,7 +1399,8 @@ def build_outputs(
             continue
         norm_latency = normalize_latency_ms(node.get("latency_ms"))
         eff_latency = effective_latency_ms(node)
-        if max_latency_ms > 0 and not is_latency_allowed(eff_latency, max_latency_ms):
+        limit_ms = max_latency_for_country(code, max_latency_ms, us_max_latency_ms)
+        if limit_ms > 0 and not is_latency_allowed(eff_latency, limit_ms):
             filtered_latency += 1
             continue
         cleaned = dict(node)
@@ -1437,16 +1452,20 @@ def build_outputs(
         "edge_total": edge_total,
         "edge_alive": edge_alive,
     }
+    filters_meta: dict[str, Any] = {
+        "allowed_countries": list(allowed_list),
+        "max_latency_ms": max_latency_ms,
+    }
+    if us_max_latency_ms is not None:
+        filters_meta["us_max_latency_ms"] = us_max_latency_ms
+
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "source": source,
         "worker_host": worker_host,
         "duration_s": round(duration_s, 1),
-        "filters": {
-            "allowed_countries": list(allowed_list),
-            "max_latency_ms": max_latency_ms,
-        },
+        "filters": filters_meta,
         "stats": stats,
         "countries": countries,
     }
@@ -1456,7 +1475,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     """生成订阅清单；住宅与低延迟出口分配多条不同主机的活跃优选入口互为备份。"""
     if not edge_hosts:
         raise ConfigError("优选入口池为空，无法生成 nodes.txt")
-    lines: list[str] = []
+    country_buckets: list[list[str]] = []
     seen_links: set[str] = set()
     index = 0
     priority_rank = {code.upper(): idx for idx, code in enumerate(cfg.priority_countries)}
@@ -1474,6 +1493,8 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             group["nodes"],
             key=lambda n: (
                 n.get("residential") != "residential",
+                effective_latency_ms(n) is None,
+                effective_latency_ms(n) or 0,
                 normalize_latency_ms(n.get("latency_ms")) is None,
                 normalize_latency_ms(n.get("latency_ms")) or 0,
             ),
@@ -1492,6 +1513,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
         )
         chosen = res_picked + other_picked
         counters = {"residential": 0, "datacenter": 0, "unknown": 0}
+        bucket: list[str] = []
         for node in chosen:
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             if link in seen_links:
@@ -1530,7 +1552,28 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             for line_idx, entry in enumerate(picked_entries, start=1):
                 suffix = f"-线{line_idx}" if len(picked_entries) > 1 else ""
                 remark = sanitize_remark(f"{name}-{kind}-{counters[kind_key]:02d}{suffix}")
-                lines.append(f"{entry}#{remark}${link}")
+                bucket.append(f"{entry}#{remark}${link}")
+        if bucket:
+            country_buckets.append(bucket)
+
+    if cfg.max_export_nodes > 0 and sum(len(b) for b in country_buckets) > cfg.max_export_nodes:
+        # 超过总导出上限时，按国家轮询公平分配名额，避免单一国家占满导致美国/日本被挤掉
+        selected_per_bucket: list[list[str]] = [[] for _ in country_buckets]
+        remaining = cfg.max_export_nodes
+        idx = 0
+        while remaining > 0:
+            progressed = False
+            for b_idx, bucket in enumerate(country_buckets):
+                if idx < len(bucket) and remaining > 0:
+                    selected_per_bucket[b_idx].append(bucket[idx])
+                    remaining -= 1
+                    progressed = True
+            if not progressed:
+                break
+            idx += 1
+        lines = [line for bucket in selected_per_bucket for line in bucket]
+    else:
+        lines = [line for bucket in country_buckets for line in bucket]
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -1840,11 +1883,13 @@ def main() -> None:
         priority_label = ",".join(cfg.priority_countries) if cfg.priority_countries else "不限"
         allowed_label = ",".join(cfg.allowed_countries) if cfg.allowed_countries else "不限"
         latency_label = f"<{cfg.max_latency_ms}ms" if cfg.max_latency_ms > 0 else "不限"
+        us_latency_label = f"<{cfg.us_max_latency_ms}ms" if cfg.us_max_latency_ms > 0 else "不限"
+        export_label = str(cfg.max_export_nodes) if cfg.max_export_nodes > 0 else "不限"
         log(
             "CONFIG",
             f"并发 {cfg.concurrency}, 重试 {cfg.check_retries}, 单节点超时 {cfg.check_timeout}s, "
-            f"检测上限 {cfg.max_check_nodes or '不限'}, 允许国家 {allowed_label}, 延迟上限 {latency_label}, "
-            f"优先国家 {priority_label}, 优质节点入口倍数 x{cfg.edge_per_node}",
+            f"检测上限 {cfg.max_check_nodes or '不限'}, 导出上限 {export_label}, 允许国家 {allowed_label}, "
+            f"延迟上限 {latency_label} (US {us_latency_label}), 优先国家 {priority_label}, 优质节点入口倍数 x{cfg.edge_per_node}",
         )
 
         rows, source = fetch_vpngate(cfg, api_session)
@@ -1866,15 +1911,21 @@ def main() -> None:
             if not filtered_sstp:
                 die("VPN GATE", f"允许国家 ({allowed_label}) 下没有可用的 SSTP(TCP) 候选节点")
 
-        if cfg.max_latency_ms > 0:
+        if cfg.max_latency_ms > 0 or cfg.us_max_latency_ms > 0:
             before_ping = len(filtered_sstp)
             filtered_sstp = [
-                n for n in filtered_sstp if n.ping is None or is_latency_allowed(n.ping, cfg.max_latency_ms)
+                n
+                for n in filtered_sstp
+                if n.ping is None
+                or is_latency_allowed(
+                    n.ping,
+                    max_latency_for_country(n.country_code, cfg.max_latency_ms, cfg.us_max_latency_ms),
+                )
             ]
             if len(filtered_sstp) != before_ping:
                 log(
                     "VPN GATE",
-                    f"按 Ping 延迟 ({latency_label}) 预过滤 SSTP 候选: {before_ping} -> {len(filtered_sstp)}",
+                    f"按 Ping 延迟 ({latency_label}, US {us_latency_label}) 预过滤 SSTP 候选: {before_ping} -> {len(filtered_sstp)}",
                 )
             if not filtered_sstp:
                 die("VPN GATE", f"允许国家 ({allowed_label}) 且延迟 ({latency_label}) 下没有可用的 SSTP(TCP) 候选节点")
@@ -1942,6 +1993,7 @@ def main() -> None:
             worker_requests=worker_requests,
             allowed_countries=cfg.allowed_countries,
             max_latency_ms=cfg.max_latency_ms,
+            us_max_latency_ms=cfg.us_max_latency_ms,
         )
 
         if data["stats"]["success"] == 0:

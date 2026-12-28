@@ -385,7 +385,11 @@ def test_main_enforces_kr_us_jp_and_under_300ms_end_to_end(monkeypatch, tmp_path
     assert data["stats"]["checked_success"] == 2
     assert data["stats"]["filtered_latency"] == 0
     assert data["stats"]["success"] == 2
-    assert data["filters"] == {"allowed_countries": ["KR", "US", "JP"], "max_latency_ms": 300}
+    assert data["filters"] == {
+        "allowed_countries": ["KR", "US", "JP"],
+        "max_latency_ms": 300,
+        "us_max_latency_ms": 800,
+    }
     assert set(data["countries"].keys()) == {"KR", "US"}
 
     nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")

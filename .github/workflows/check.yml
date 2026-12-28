@@ -10,9 +10,13 @@ on:
   workflow_dispatch:
     inputs:
       max_nodes:
-        description: '最多检测多少个节点（默认 200 保护 CF 免费额度，0 = 全部）'
+        description: '最多检测多少个候选节点（默认 200 保护 CF 免费额度，0 = 全部）'
         required: false
         default: '200'
+      max_export_nodes:
+        description: '订阅最终最多输出多少条链接（默认 150，0 = 不限）'
+        required: false
+        default: '150'
       concurrency:
         description: '并发数（建议 16–24，过高易触发 Worker 限流）'
         required: false
@@ -26,13 +30,17 @@ on:
         required: false
         default: 'KR,US,JP'
       max_latency_ms:
-        description: '最大允许延迟（毫秒，严格小于该值，0 = 不限）'
+        description: 'KR/JP 等默认最大允许延迟（毫秒，严格小于该值，0 = 不限）'
         required: false
         default: '300'
+      us_max_latency_ms:
+        description: '美国 (US) 节点放宽后的最大允许延迟（毫秒，0 = 不限）'
+        required: false
+        default: '800'
       priority_countries:
         description: '优先检测与展示的国家代码（逗号分隔）'
         required: false
-        default: 'KR,US,JP'
+        default: 'US,KR,JP'
 
 permissions:
   contents: read
@@ -76,9 +84,11 @@ jobs:
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '200' }}
+          MAX_EXPORT_NODES: ${{ github.event.inputs.max_export_nodes || '150' }}
           ALLOWED_COUNTRIES: ${{ github.event.inputs.allowed_countries || 'KR,US,JP' }}
           MAX_LATENCY_MS: ${{ github.event.inputs.max_latency_ms || '300' }}
-          PRIORITY_COUNTRIES: ${{ github.event.inputs.priority_countries || 'KR,US,JP' }}
+          US_MAX_LATENCY_MS: ${{ github.event.inputs.us_max_latency_ms || '800' }}
+          PRIORITY_COUNTRIES: ${{ github.event.inputs.priority_countries || 'US,KR,JP' }}
           VLESS_UUID: ${{ secrets.VLESS_UUID }}
           VLESS_HOST: ${{ secrets.VLESS_HOST }}
           VLESS_PATH: ${{ vars.VLESS_PATH || '' }}

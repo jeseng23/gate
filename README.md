@@ -72,13 +72,15 @@ on:
 | `CHECK_WORKER` | 无（必需） | 检测地址前缀，必须以 `sstp=vpn:vpn@` 结尾。工作流由 Secret `DOMAIN` 拼出 |
 | `DOMAIN` | 无 | 仅工作流使用；Secret 形式，值为 Worker 的 host |
 | `ALLOWED_COUNTRIES` | `KR,US,JP` | 允许保留的国家/地区白名单（逗号分隔）；同时用于检测前预过滤与出口 IP 二次校验，置空表示不限国家 |
-| `MAX_LATENCY_MS` | `300` | 最大允许节点延迟（毫秒，优先按真实 Ping 判定），**严格小于**该值（如 `299ms` 通过、`300ms` 过滤），`0` 表示不限制 |
-| `PRIORITY_COUNTRIES` | `KR,US,JP` | 优先检测与优先展示的国家代码（逗号分隔），检测前按国家轮询排序 |
+| `MAX_LATENCY_MS` | `300` | KR/JP 等默认最大允许节点延迟（毫秒，优先按真实 Ping 判定），**严格小于**该值，`0` 表示不限制 |
+| `US_MAX_LATENCY_MS` | `800` | 美国 (`US`) 节点单独放宽的最大允许延迟（毫秒，严格小于该值，`0` 表示不限制），避免跨太平洋高 Ping 误杀稀缺美国节点 |
+| `PRIORITY_COUNTRIES` | `US,KR,JP` | 优先检测与优先展示的国家代码（逗号分隔），检测与导出均按国家轮询分配名额 |
 | `CHECK_CONCURRENCY` | `20` | 并发检测数，建议 16–24 |
 | `CHECK_TIMEOUT` | `25` | 单节点检测超时（秒）。检测 Worker 通常十余秒内返回，不建议设太大 |
 | `CHECK_RETRIES` | `1` | 单节点检测瞬态失败后的重试次数，`0` 表示不重试 |
 | `CHECK_DEADLINE` | `1200` | 整轮检测的总截止时间（秒），超时未完成的节点按失败处理 |
-| `MAX_CHECK_NODES` | `200` | 最多检测多少个节点，`0` 表示全部；按优先国家轮询 + Ping 从低到高截取 |
+| `MAX_CHECK_NODES` | `200` | 最多检测多少个候选节点，`0` 表示全部；按优先国家轮询 + Ping 从低到高截取 |
+| `MAX_EXPORT_NODES` | `150` | 最终订阅（`nodes.txt` / `v2rayng.txt` / `clash.yaml`）最多输出多少条链接，`0` 表示不限制；超限时按国家轮询公平截断 |
 | `MIN_SUCCESS_RATIO` | `0` | 成功率低于该比例时拒绝发布（0–1），`0` 表示不启用 |
 | `MAX_RESIDENTIAL_PER_COUNTRY` | `50` | 每个国家/地区写入 nodes.txt 的住宅节点上限 |
 | `MAX_DATACENTER_PER_COUNTRY` | `30` | 每个国家/地区写入 nodes.txt 的机房/未知节点上限 |
