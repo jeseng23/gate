@@ -20,7 +20,7 @@ on:
       concurrency:
         description: '并发数（建议 16–24，过高易触发 Worker 限流）'
         required: false
-        default: '20'
+        default: '16'
       timeout:
         description: '单节点检测超时（秒）'
         required: false
